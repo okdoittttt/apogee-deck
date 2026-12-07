@@ -225,7 +225,8 @@ flowchart TB
 ## 6. 다음 할 일
 
 1. ~~0단계: 시험 문서~~ ✅ · ~~1단계 설계·구현~~ ✅ (손 확인만 남음: 앱에서 실제 모델로 PPTX 보기).
-2. 2단계(글자 수정) 설계: `docx.py` 의 글자 알고리즘을 PPTX 와 같이 쓸지 정하고(결정 3) `12-text-edit.md` 작성.
+2. ~~2단계(글자 수정) 설계·구현~~ ✅ (`12-text-edit.md`). 손 확인 남음: `works/files/pptx-check/` 를 PowerPoint 로 열기, 앱에서 실제 모델로 고치기.
+3. 3단계(슬라이드 구조: 복제·지우기·옮기기, 노트 만들기) 설계 `13-slides.md`.
 
 ---
 
@@ -244,3 +245,10 @@ flowchart TB
   - 연결: `VIEWABLE_KINDS`, `load_editable(view_only=True)`, `EditablePptx`, 보기 도구의 `slide` 인자와 `PPTX_VIEW_LEGEND`. `edit_document` 에 PPTX 를 주면 "아직 볼 수만 있다" 오류.
   - 설계와 달라진 점: 날짜·번호 **자리표시자**만 숨긴다. 시험 문서처럼 필드가 든 **텍스트 상자**는 보인다 (사용자가 만든 상자라 지울 일이 있을 수 있다). 도형 이름은 기본 이름이어도 늘 보여준다 (규칙이 단순하고 위치를 찾기 쉽다). XML 부분은 `[Content_Types].xml` 에 Override 로 등록돼야 통과한다 (확장자 기본값 `application/xml` 로는 PowerPoint 가 무엇인지 모른다, `customXml/` 은 예외).
   - 테스트 1,020개 통과 (새로 39개), `make lint` 통과.
+- 1단계 커밋 `3c27ff2`.
+- 2단계 설계 `12-text-edit.md` (결정 7개 모두 추천안) → 구현 (커밋 전):
+  - `diff.py` 로 비교 알고리즘 공통화 (DOCX 동작 그대로).
+  - PPTX 글자 바꾸기(채우기·`⏎`·`\n` 나누기 포함), 문단 넣기·지우기·합치기, 글머리 수준. 링크 안 넣기는 링크를 따르고, 필드·링크 경계는 실패. 한글 `lang`, 넘침 경고, 저장 전 구조 검사(실패하면 저장하지 않고 로그).
+  - 연결: `EDITABLE_KINDS` 에 PPTX, 버전 비교(`units_of`), 도구 설명·결과(슬라이드 위치), `system.md`, 수정본 패널의 PPTX 미리보기 안내.
+  - 테스트 1,049개 통과 (2단계에서 새로 29개), `make lint` 통과.
+
