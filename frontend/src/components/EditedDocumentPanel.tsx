@@ -185,6 +185,19 @@ function TextPreview({ text, kind }: { text: string; kind: string }) {
 }
 
 function Preview({ documentId, kind }: { documentId: string; kind: string }) {
+  // PowerPoint 는 아직 그릴 수 없다 (works/pptx/10-plan.md 4단계). 파일을 글자로 읽으면 깨져 보인다.
+  if (kind === "pptx") {
+    return (
+      <p className="mt-6 text-sm text-muted">
+        PowerPoint 미리보기는 아직 지원하지 않습니다. 위의 다운로드로 내려받아 PowerPoint 나 Keynote 로 열어 보세요.
+        바뀐 글자는 변경이력 탭에서 볼 수 있습니다.
+      </p>
+    );
+  }
+  return <FilePreview documentId={documentId} kind={kind} />;
+}
+
+function FilePreview({ documentId, kind }: { documentId: string; kind: string }) {
   const [file, setFile] = useState<{ id: string; blob: Blob; text: string | null } | null>(null);
   const [error, setError] = useState<{ id: string; message: string } | null>(null);
 

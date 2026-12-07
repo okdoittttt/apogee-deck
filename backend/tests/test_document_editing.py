@@ -10,6 +10,7 @@ from editing_fakes import CONVERSATION, USER, FakeSession, FakeStorage, source_d
 
 from app.documents.editing import service as editing_service
 from app.documents.editing.docx import DocxDocument
+from app.documents.editing.pptx import PptxDocument
 from app.documents.editing.service import (
     FILENAME_LIMIT,
     create_revision,
@@ -123,11 +124,6 @@ async def test_not_found(document_id):
 async def test_unsupported_kind(kind):
     with pytest.raises(EditError, match=f"Editing {kind.upper()} documents is not supported"):
         await revise(source_doc(kind=kind), b"x", [Edit("x", "y")])
-
-
-async def test_pptx_can_only_be_viewed():
-    with pytest.raises(EditError, match=r"PowerPoint \(PPTX\) presentations is not supported yet"):
-        await revise(source_doc(kind="pptx"), b"x", [Edit("x", "y")])
 
 
 @pytest.mark.parametrize("status", ["processing", "failed"])
@@ -332,3 +328,54 @@ async def test_editing_an_older_version_is_refused():
         )
     assert str(v3.id) in str(caught.value) and "revision 3" in str(caught.value)
     assert session.added == []
+
+
+# --- PPTX ----------------------------------------------------------------------------------------
+
+PPTX = (Path(__file__).parent / "fixtures" / "deck-ko.pptx").read_bytes()
+PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+
+
+async def revise_pptx(edits, *, later=("ready",), track_changes=None):
+    source = source_doc(kind="pptx", filename="자전거.pptx", mime_type=PPTX_MIME)
+    storage = FakeStorage({source.storage_key: PPTX})
+    session = FakeSession(source, later=list(later))
+    revision = await create_revision(
+        session,
+        storage,
+        document_id=str(source.id),
+        conversation_id=str(CONVERSATION),
+        edits=edits,
+        max_bytes=10_000_000,
+        parse_wait=5.0,
+        track_changes=track_changes,
+    )
+    return revision, session, storage
+
+
+async def test_pptx_revision_is_parsed_like_an_upload(monkeypatch):
+    calls = fake_parse(monkeypatch)
+    revision, session, storage = await revise_pptx(
+        [Edit("평일과 주말 비교", "주중과 주말 비교"), Edit("없는 글자", "x")]
+    )
+    (doc,) = session.added
+    assert doc.filename == "자전거 (수정 2).pptx"
+    saved = storage.objects[doc.storage_key]
+    assert "[p16] (제목) 주중과 주말 비교" in PptxDocument.from_bytes(saved).view(1, 999).text
+    assert calls == [(doc.id, saved, "pptx", doc.filename)]
+    assert revision.changes[0].line == 16
+    assert revision.changes[0].note == "슬라이드 3 · 제목"
+    assert len(revision.failures) == 1 and "not found" in revision.failures[0]
+
+
+async def test_pptx_track_changes_is_refused(monkeypatch):
+    fake_parse(monkeypatch)
+    with pytest.raises(EditError, match="PowerPoint has no tracked changes"):
+        await revise_pptx([Edit("다음 단계", "앞으로")], track_changes=True)
+
+
+async def test_pptx_broken_result_is_not_saved(monkeypatch):
+    fake_parse(monkeypatch)
+    monkeypatch.setattr(PptxDocument, "check", lambda self, saved: ["ppt/x.xml is broken"])
+    with pytest.raises(EditError, match="failed an internal structure check"):
+        await revise_pptx([Edit("다음 단계", "앞으로")])

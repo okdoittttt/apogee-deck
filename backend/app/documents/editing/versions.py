@@ -18,6 +18,7 @@ from app.documents import service as documents
 from app.documents.editing import text
 from app.documents.editing.compare import Block, Unit, compare
 from app.documents.editing.docx import DocxDocument
+from app.documents.editing.pptx import PptxDocument
 from app.documents.editing.service import EDITABLE_KINDS, latest_revision, revision_filename
 from app.documents.formats import DocumentKind
 from app.documents.service import storage_key
@@ -112,7 +113,7 @@ class Comparison:
 
 
 def units_of(kind: str, data: bytes) -> tuple[list[Unit], str]:
-    """원본 파일에서 비교할 단위를 뽑는다. DOCX 는 글자가 있는 문단, 텍스트 형식은 줄.
+    """원본 파일에서 비교할 단위를 뽑는다. DOCX·PPTX 는 글자가 있는 문단, 텍스트 형식은 줄.
 
     Args:
         kind: 문서 형식.
@@ -127,6 +128,14 @@ def units_of(kind: str, data: bytes) -> tuple[list[Unit], str]:
     if kind == DocumentKind.DOCX:
         paragraphs = DocxDocument.from_bytes(data).paragraphs
         units = [Unit(f"p{p.number}", p.text, p.location) for p in paragraphs if p.text.strip()]
+        return units, "paragraph"
+    if kind == DocumentKind.PPTX:
+        slides = PptxDocument.from_bytes(data).paragraphs
+        units = [
+            Unit(f"p{p.number}", p.text, f"슬라이드 {p.slide} · {p.location}")
+            for p in slides
+            if p.text.strip()
+        ]
         return units, "paragraph"
     decoded, _ = text.decode(data)
     lines = decoded.split("\n")
@@ -165,7 +174,7 @@ async def compare_with_previous(
                 Document.conversation_id == doc.conversation_id,
             )
         )
-    unit = "paragraph" if doc.kind == DocumentKind.DOCX else "line"
+    unit = "paragraph" if doc.kind in (DocumentKind.DOCX, DocumentKind.PPTX) else "line"
     if previous is None:
         return Comparison(None, [], unit)
     new_units, unit = units_of(doc.kind, await storage.get(doc.storage_key))

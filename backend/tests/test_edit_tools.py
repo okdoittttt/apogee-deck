@@ -13,6 +13,7 @@ from app.core.config import Settings
 from app.core.errors import ToolError
 from app.documents.editing import service as editing
 from app.documents.editing.docx import DocxDocument
+from app.documents.editing.pptx import PptxDocument
 from app.documents.editing.text import DocumentProperties, Edit
 from app.orchestration.events import StepRecorder, ToolFinished, ToolStarted, tool_documents
 from app.orchestration.tooling import handle_tool_error
@@ -515,12 +516,33 @@ async def test_view_pptx_slide_and_query(monkeypatch):
     assert "There is no slide 12; the presentation has 10 slides." in missing
 
 
-async def test_edit_pptx_is_refused_and_points_to_view(monkeypatch):
-    source, session, _ = install_pptx(monkeypatch)
+async def test_edit_pptx_reports_slide_and_place(monkeypatch):
+    source, session, storage = install_pptx(monkeypatch)
+    session.later = ["ready"]
+    monkeypatch.setattr(editing.documents, "schedule_parse", _done)
     tool = document_tools.make_edit_document(Settings())
-    message = await failure(
-        tool,
-        {"document_id": str(source.id), "edits": [{"old_text": "다음 단계", "new_text": "앞으로"}]},
+    message = await tool.ainvoke(
+        call(
+            "edit_document",
+            {
+                "document_id": str(source.id),
+                "edits": [
+                    {"old_text": "61,900", "new_text": "62,400"},
+                    {"op": "set_style", "paragraph": "p9", "style": "수준 2"},
+                ],
+            },
+        ),
+        config=CONFIG,
     )
-    assert "Editing PowerPoint (PPTX) presentations is not supported yet" in message
-    assert session.added == []
+    assert "1. paragraph p47: '61,900' -> '62,400' (슬라이드 4 · 표1 6행 4열)" in message.content
+    assert "2. set paragraph p9 (슬라이드 2 · 본문) to bullet level 2" in message.content
+    assert message.artifact["documents"][0]["kind"] == "pptx"
+    (doc,) = session.added
+    text = PptxDocument.from_bytes(storage.objects[doc.storage_key]).view(1, 999).text
+    assert "(본문 · 수준 2) 고장 신고는 평균 1.8일 안에 처리" in text
+
+
+def _done(*args):
+    future = asyncio.get_running_loop().create_future()
+    future.set_result(None)
+    return future

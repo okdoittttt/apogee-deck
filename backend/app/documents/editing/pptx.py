@@ -13,14 +13,25 @@
 """
 
 import re
-from collections.abc import Iterator
-from dataclasses import dataclass, field
+from collections.abc import Hashable, Iterator, Sequence
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
+from typing import Literal
 
 from lxml import etree
 
-from app.documents.editing import ooxml
+from app.documents.editing import diff, ooxml
 from app.documents.editing.docx import LINE_BREAK, WALL, ParagraphView
-from app.documents.editing.text import EditError, matches_query
+from app.documents.editing.text import (
+    Change,
+    Edit,
+    EditError,
+    in_url,
+    matches_query,
+    snippets,
+    targets_url,
+    url_spans,
+)
 
 P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 """PresentationML 네임스페이스."""
@@ -144,6 +155,8 @@ class PptxDocument:
         self._roots: dict[str, etree._Element] = {}
         self._dirty: set[str] = set()
         self._rows: list[_Row] | None = None
+        self._original = b""
+        self._marked_total = 0
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "PptxDocument":
@@ -173,7 +186,9 @@ class PptxDocument:
             raise EditError(
                 "This file does not look like a PowerPoint presentation, so it cannot be edited."
             )
-        return cls(entries, main, cls._read_slides(main, contents))
+        document = cls(entries, main, cls._read_slides(main, contents))
+        document._original = data
+        return document
 
     @staticmethod
     def _read_slides(main: str, contents: dict[str, bytes]) -> list[Slide]:
@@ -411,6 +426,458 @@ class PptxDocument:
         if slide.hidden:
             parts.append("숨김")
         return f"=== {' · '.join(parts)} ==="
+
+    # --- 수정 ------------------------------------------------------------------------------------
+
+    def apply_some(self, edits: Sequence[Edit]) -> tuple[list[Change], list[EditError]]:
+        """수정을 순서대로 적용하고, 적용할 수 없는 수정은 그 수정만 되돌리고 건너뛴다.
+
+        수정 안의 문단 번호(``paragraph``)는 모두 **이 호출을 시작할 때의 번호**다. 앞 수정이 문단을 나누거나
+        지워도 뒤 수정의 ``p7`` 은 원래 p7 문단을 가리킨다. ``old_text`` 는 앞 수정을 적용한 글자에서 찾는다.
+        글자 상자의 글자가 크게 늘면 그 수정의 요약에 넘침 경고를 붙인다.
+
+        Args:
+            edits: 적용할 수정 (1개 이상).
+
+        Returns:
+            ``(성공한 수정의 바뀐 곳 요약, 실패한 수정의 오류)``.
+
+        Raises:
+            EditError: 수정이 없을 때.
+        """
+        if not edits:
+            raise EditError("No edits were given.")
+        self._mark()
+        baseline = self._body_sizes()
+        warned: set[tuple[str, str]] = set()
+        changes: list[Change] = []
+        failures: list[EditError] = []
+        try:
+            for index, edit in enumerate(edits, 1):
+                snapshot = self._snapshot()
+                try:
+                    change = self._dispatch(index, edit)
+                except EditError as exc:
+                    self._restore(snapshot)
+                    failures.append(exc)
+                    continue
+                changes.append(self._overflow(change, baseline, warned))
+        finally:
+            self._unmark()
+        return changes, failures
+
+    def apply_edits(self, edits: Sequence[Edit]) -> list[Change]:
+        """수정을 순서대로 적용한다. 하나라도 실패하면 아무것도 적용하지 않는다.
+
+        Args:
+            edits: 적용할 수정 (1개 이상).
+
+        Returns:
+            바뀐 곳 요약.
+
+        Raises:
+            EditError: 수정이 없거나, 어느 수정이든 적용할 수 없을 때 (첫 실패의 오류).
+        """
+        snapshot = self._snapshot()
+        changes, failures = self.apply_some(edits)
+        if failures:
+            self._restore(snapshot)
+            raise failures[0]
+        return changes
+
+    def check(self, saved: bytes) -> list[str]:
+        """저장한 내용(``to_bytes``)에 원본에 없던 구조 문제가 있는지 (``check_saved``).
+
+        Args:
+            saved: 저장한 파일 내용.
+
+        Returns:
+            새로 생긴 구조 문제 (영어). 없으면 빈 목록.
+        """
+        return check_saved(self._original, saved)
+
+    def _snapshot(self) -> tuple[dict[str, bytes], set[str]]:
+        return {n: etree.tostring(r) for n, r in self._roots.items()}, set(self._dirty)
+
+    def _restore(self, snapshot: tuple[dict[str, bytes], set[str]]) -> None:
+        roots, dirty = snapshot
+        self._roots = {n: ooxml.parse_xml(data, _NOUN) for n, data in roots.items()}
+        self._dirty = set(dirty)
+        self._rows = None
+
+    def _mark(self) -> None:
+        """문단에 지금 번호를 임시 속성으로 단다. 앞 수정이 문단을 나누거나 지워도 원래 문단을 찾는다."""
+        self._unmark()
+        paragraphs = self.paragraphs
+        for paragraph in paragraphs:
+            paragraph.element.set(_MARK, str(paragraph.number))
+        self._marked_total = len(paragraphs)
+
+    def _unmark(self) -> None:
+        for root in self._roots.values():
+            for element in root.iter(_a("p")):
+                if _MARK in element.attrib:
+                    del element.attrib[_MARK]
+
+    def _changed(self, part: str) -> None:
+        self._dirty.add(part)
+        self._rows = None
+
+    def _dispatch(self, index: int, edit: Edit) -> Change:
+        if edit.op == "replace":
+            return self._replace(index, edit)
+        if edit.op == "insert_paragraph":
+            return self._insert_paragraph(index, edit)
+        if edit.op == "delete_paragraph":
+            return self._delete_paragraph(index, edit)
+        if edit.op == "merge":
+            return self._merge(index, edit)
+        if edit.op == "set_style":
+            return self._set_level(index, edit)
+        raise EditError(
+            f"Edit {index}: op {edit.op!r} is not available for PowerPoint presentations yet. "
+            f"Use one of: {', '.join(PPTX_OPS)}.",
+            index,
+        )
+
+    def _paragraph(self, index: int, ref: str | None) -> Paragraph:
+        """수정의 문단 번호(``"p12"``)가 가리키는 문단. 번호는 호출을 시작할 때의 번호다."""
+        if not ref or not ref.strip():
+            raise EditError(f'Edit {index}: paragraph is required (for example "p12").', index)
+        match = _PARAGRAPH_REF.fullmatch(ref.strip())
+        if not match:
+            raise EditError(f'Edit {index}: paragraph must look like "p12".', index)
+        number = int(match.group(1))
+        if not 1 <= number <= self._marked_total:
+            raise EditError(
+                f"Edit {index}: paragraph p{number} does not exist "
+                f"(the presentation has p1 to p{self._marked_total}).",
+                index,
+            )
+        for paragraph in self.paragraphs:
+            if paragraph.element.get(_MARK) == str(number):
+                return paragraph
+        raise EditError(
+            f"Edit {index}: paragraph p{number} was removed by an earlier edit in this call.", index
+        )
+
+    @staticmethod
+    def _number(paragraph: Paragraph) -> int:
+        """호출을 시작할 때의 문단 번호 (이번 호출에서 새로 생긴 문단이면 지금 번호)."""
+        mark = paragraph.element.get(_MARK)
+        return int(mark) if mark else paragraph.number
+
+    def _where(self, paragraph: Paragraph) -> str:
+        """결과에 보여줄 위치 (예: ``"슬라이드 3 · 제목"``)."""
+        return f"슬라이드 {paragraph.slide} · {paragraph.location}"
+
+    # --- 글자 바꾸기 ------------------------------------------------------------------------------
+
+    def _replace(self, index: int, edit: Edit) -> Change:
+        old = edit.old_text.replace("\r\n", "\n")
+        new = edit.new_text.replace("\r\n", "\n")
+        if "\n" not in old:
+            new = re.sub(r"\n{2,}", "\n", new)  # 빈 줄은 문단 나누기 하나로 본다
+        if not old:
+            if edit.paragraph and new:
+                return self._fill(index, self._paragraph(index, edit.paragraph), new)
+            raise EditError(
+                f"Edit {index}: old_text is empty. To put text into an empty placeholder or "
+                'table cell, also set paragraph (for example "p12").',
+                index,
+            )
+        if old == new:
+            raise EditError(f"Edit {index}: old_text and new_text are the same.", index)
+        if _FORBIDDEN_CHARS.search(new):
+            raise EditError(f"Edit {index}: new_text contains control characters.", index)
+        target = self._paragraph(index, edit.paragraph) if edit.paragraph else None
+        targets = [target] if target is not None else self.paragraphs
+        hits = [(p, start) for p in targets for start in diff.find_all(p.text, old)]
+        if not hits and "\n" in old:
+            # 문단 안 줄바꿈을 날것의 줄바꿈으로 쓴 old_text 도 받는다.
+            soft_old, soft_new = old.replace("\n", LINE_BREAK), new.replace("\n", LINE_BREAK)
+            soft = [(p, start) for p in targets for start in diff.find_all(p.text, soft_old)]
+            if soft:
+                old, new, hits = soft_old, soft_new, soft
+        if not hits:
+            raise self._not_found(index, old, targets, edit.paragraph)
+        in_urls: list[int] = []
+        if edit.replace_all and not targets_url(old):
+            in_urls = [
+                self._number(p) for p, s in hits if in_url(url_spans(p.text), s, s + len(old))
+            ]
+        if len(hits) > 1 and not edit.replace_all:
+            raise EditError(
+                f"Edit {index}: old_text appears {len(hits)} times. Include more surrounding text "
+                'so that it matches exactly one place, set paragraph (for example "p12") to '
+                "search only one paragraph, or set replace_all to change every occurrence.",
+                index,
+            )
+        lost = 0
+        by_paragraph: dict[int, tuple[Paragraph, list[int]]] = {}
+        for paragraph, start in hits:
+            _, starts = by_paragraph.setdefault(id(paragraph.element), (paragraph, []))
+            if not starts or start >= starts[-1] + len(old):  # replace_all 은 겹치지 않게
+                starts.append(start)
+        first = hits[0][0]
+        number = self._number(first)
+        where = self._where(first)
+        count, places, added = 0, [], 0
+        for paragraph, starts in by_paragraph.values():
+            editor = _Editor(paragraph.element, index, self._number(paragraph))
+            for start in starts:
+                span = editor.glyphs[start : start + len(old)]
+                lost += diff.lost_formatting(
+                    old, new, [g.key for g in span], [g.wall for g in span]
+                )
+            # 같은 문단 안에서는 뒤에서부터 고쳐야 앞쪽 글자 위치가 그대로다.
+            for start in reversed(starts):
+                editor.replace(start, old, new)
+            editor.commit()
+            pieces = _split(paragraph.element)
+            added += len(pieces) - 1
+            count += len(starts)
+            places.extend([self._number(paragraph)] * len(starts))
+            self._changed(paragraph.part)
+        notes = [where] if len(by_paragraph) == 1 else []
+        if added:
+            notes.append(
+                f"split into {added + 1} paragraphs"
+                if len(by_paragraph) == 1
+                else f"{added} new paragraphs from line breaks"
+            )
+        if lost:
+            notes.append(
+                f"{lost} formatted piece{'s' if lost > 1 else ''} (such as bold words or links) "
+                "did not appear unchanged in new_text, so that text now has the formatting of "
+                "the text around it"
+            )
+        before, after = snippets(old, new)
+        return Change(
+            index,
+            number,
+            count,
+            before,
+            after,
+            note="; ".join(notes),
+            places=tuple(places),
+            in_urls=tuple(in_urls),
+        )
+
+    def _not_found(
+        self, index: int, old: str, targets: list[Paragraph], ref: str | None
+    ) -> EditError:
+        where = f"paragraph {ref}" if ref is not None else "the presentation"
+        message = f"Edit {index}: old_text was not found in {where}."
+        joined = "\n".join(p.text for p in targets)
+        if ref is None and "\n" in old and old in joined:
+            message += (
+                " It spans more than one paragraph; edit each paragraph separately, or "
+                'merge them first with op "merge".'
+            )
+        elif _PARAGRAPH_PREFIX.match(old):
+            message += " Do not include paragraph number prefixes such as [p12] in old_text."
+        else:
+            message += (
+                " Copy it exactly from the view, including spaces and punctuation, "
+                "and keep it inside one paragraph."
+            )
+        return EditError(message, index)
+
+    def _fill(self, index: int, paragraph: Paragraph, new: str) -> Change:
+        """빈 문단(빈 자리표시자·표 칸·노트)에 글자를 넣는다. 서식은 문단 끝 서식(``a:endParaRPr``)."""
+        number = self._number(paragraph)
+        if paragraph.text:
+            raise EditError(
+                f"Edit {index}: old_text is empty, but paragraph p{number} is not empty. Put the "
+                "text to change in old_text.",
+                index,
+            )
+        _check_new_text(index, new)
+        element = paragraph.element
+        for child in list(element):  # 빈 run·줄바꿈만 남은 문단이면 비운다
+            if child.tag in (_a("r"), _a("br")):
+                element.remove(child)
+        run = element.makeelement(_a("r"))
+        run.append(_props_from_end(element))
+        end = element.find(_a("endParaRPr"))
+        if end is not None:
+            end.addprevious(run)
+        else:
+            element.append(run)
+        _write_run(run, _text_tokens(new, _needs_korean(run, new)))
+        pieces = _split(element)
+        self._changed(paragraph.part)
+        added = len(pieces) - 1
+        note = f"filled empty paragraph p{number} ({self._where(paragraph)})"
+        if added:
+            note += f", split into {added + 1}"
+        return Change(index, number, 1, "", _snip(new), note=note)
+
+    # --- 문단 ------------------------------------------------------------------------------------
+
+    def _insert_paragraph(self, index: int, edit: Edit) -> Change:
+        """기준 문단 앞이나 뒤(같은 글자 상자 안)에 새 문단을 넣는다. ``new_text`` 의 줄마다 문단 하나."""
+        reference = self._paragraph(index, edit.paragraph)
+        number = self._number(reference)
+        position = edit.position
+        if position not in ("before", "after"):
+            raise EditError(f'Edit {index}: position must be "before" or "after".', index)
+        text = re.sub(r"\n{2,}", "\n", edit.new_text.replace("\r\n", "\n")).strip("\n")
+        lines = text.split("\n")
+        if not text.strip() or any(not line.strip() for line in lines):
+            raise EditError(
+                f"Edit {index}: new_text is the text of the new paragraph and cannot be empty "
+                "(empty paragraphs cannot be added).",
+                index,
+            )
+        _check_new_text(index, text)
+        level = _level(index, edit.style) if edit.style and edit.style.strip() else None
+        anchor = reference.element
+        for line in lines:
+            new = anchor.makeelement(_a("p"))
+            props = reference.element.find(_a("pPr"))
+            if props is not None:
+                new.append(deepcopy(props))
+            run = etree.SubElement(new, _a("r"))
+            run.append(_props_like(reference.element))
+            _write_run(run, _text_tokens(line, _needs_korean(run, line)))
+            end = reference.element.find(_a("endParaRPr"))
+            if end is not None:
+                new.append(deepcopy(end))
+            if level is not None:
+                _set_lvl(new, level)
+            if position == "after":
+                anchor.addnext(new)
+                anchor = new
+            else:
+                reference.element.addprevious(new)
+        self._changed(reference.part)
+        count = f"{len(lines)} paragraphs" if len(lines) > 1 else "a paragraph"
+        note = f"inserted {count} {position} p{number} ({self._where(reference)}): {_snip(text)!r}"
+        return Change(index, number, len(lines), "", _snip(text), kind=edit.op, note=note)
+
+    def _delete_paragraph(self, index: int, edit: Edit) -> Change:
+        """문단을 지운다. 글자 상자의 마지막 문단이면 글자만 비운다 (상자에는 문단이 하나는 있어야 한다)."""
+        paragraph = self._paragraph(index, edit.paragraph)
+        number = self._number(paragraph)
+        element = paragraph.element
+        parent = element.getparent()
+        assert parent is not None
+        note = f"deleted paragraph p{number} ({self._where(paragraph)}): {_snip(paragraph.text)!r}"
+        if len(parent.findall(_a("p"))) > 1:
+            parent.remove(element)
+        else:
+            for child in list(element):
+                if child.tag not in (_a("pPr"), _a("endParaRPr")):
+                    element.remove(child)
+            note += (
+                " (its text was removed but the empty paragraph stays, because a text box or "
+                "table cell must keep one paragraph)"
+            )
+        self._changed(paragraph.part)
+        return Change(index, number, 1, _snip(paragraph.text), "", kind=edit.op, note=note)
+
+    def _merge(self, index: int, edit: Edit) -> Change:
+        """문단과 바로 다음 문단(같은 글자 상자 안)을 합친다. 앞 문단의 문단 서식을 쓴다."""
+        first = self._paragraph(index, edit.paragraph)
+        number = self._number(first)
+        sibling = first.element.getnext()
+        second = next((x for x in self.paragraphs if x.element is sibling), None)
+        if second is None:
+            raise EditError(
+                f"Edit {index}: paragraph p{number} has no paragraph right after it in the same "
+                "text box or table cell. Only a paragraph and the one right after it can be "
+                "merged.",
+                index,
+            )
+        left, right = first.text, second.text
+        if left and right and not left[-1].isspace() and not right[0].isspace():
+            editor = _Editor(first.element, index, number)
+            try:
+                editor.insert_end(" ")
+                editor.commit()
+            except EditError:
+                pass  # 끝이 필드라 따를 글자가 없으면 띄어쓰기 없이 붙인다
+        end = first.element.find(_a("endParaRPr"))
+        if end is not None:
+            first.element.remove(end)
+        for child in list(second.element):
+            if child.tag != _a("pPr"):
+                first.element.append(child)
+        parent = second.element.getparent()
+        assert parent is not None
+        parent.remove(second.element)
+        self._changed(first.part)
+        merged = next(x for x in self.paragraphs if x.element is first.element)
+        return Change(
+            index,
+            number,
+            1,
+            "",
+            "",
+            kind="merge",
+            note=f"merged paragraph p{number} with the next paragraph "
+            f"(p{self._number(second)}, {self._where(first)}): {_snip(merged.text)!r}",
+        )
+
+    def _set_level(self, index: int, edit: Edit) -> Change:
+        """문단의 글머리 수준을 바꾼다 (``style`` 에 ``"수준 2"`` 처럼)."""
+        paragraph = self._paragraph(index, edit.paragraph)
+        number = self._number(paragraph)
+        level = _level(index, edit.style)
+        _set_lvl(paragraph.element, level)
+        self._changed(paragraph.part)
+        return Change(
+            index,
+            number,
+            1,
+            "",
+            "",
+            kind=edit.op,
+            note=f"set paragraph p{number} ({self._where(paragraph)}) to bullet level {level + 1}",
+        )
+
+    # --- 넘침 경고 ---------------------------------------------------------------------------------
+
+    def _body_sizes(self) -> dict[tuple[str, str], int]:
+        """글자 상자(``txBody``)마다 글자 수. 열쇠는 ``(부분, XML 경로)``."""
+        sizes: dict[tuple[str, str], int] = {}
+        for paragraph in self.paragraphs:
+            body = paragraph.element.getparent()
+            if body is None:
+                continue
+            key = (paragraph.part, body.getroottree().getpath(body))
+            sizes[key] = sizes.get(key, 0) + len(paragraph.text)
+        return sizes
+
+    def _overflow(
+        self, change: Change, baseline: dict[tuple[str, str], int], warned: set[tuple[str, str]]
+    ) -> Change:
+        """글자 상자의 글자가 처음보다 크게 늘었으면 그 수정의 요약에 넘침 경고를 붙인다."""
+        notes = []
+        for key, size in self._body_sizes().items():
+            before = baseline.get(key)
+            if before is None or key in warned:
+                continue
+            if size > before * _OVERFLOW_RATIO and size - before > _OVERFLOW_CHARS:
+                warned.add(key)
+                first = next(
+                    p
+                    for p in self.paragraphs
+                    if p.part == key[0]
+                    and p.element.getparent() is not None
+                    and p.element.getparent().getroottree().getpath(p.element.getparent()) == key[1]
+                )
+                notes.append(
+                    f"the text box of p{first.number} (slide {first.slide}) grew from {before} to "
+                    f"{size} characters; it may no longer fit, so ask the user to open the file "
+                    "and check"
+                )
+        if not notes:
+            return change
+        note = "; ".join([change.note, *notes]) if change.note else "; ".join(notes)
+        return replace(change, note=note)
 
     # --- 저장 ------------------------------------------------------------------------------------
 
@@ -746,3 +1213,410 @@ def check_saved(original: bytes, saved: bytes) -> list[str]:
     before = {i.filename: d for i, d in ooxml.read_entries(original, _NOUN)}
     after = {i.filename: d for i, d in ooxml.read_entries(saved, _NOUN)}
     return sorted(presentation_problems(after) - presentation_problems(before))
+
+
+# --- 글자 수정 도우미 ------------------------------------------------------------------------------
+
+PPTX_OPS = ("replace", "insert_paragraph", "delete_paragraph", "merge", "set_style")
+"""PowerPoint 에서 지금 할 수 있는 수정 종류."""
+
+KOREAN_LANG = True
+"""넣는 글자에 한글이 있고 따를 글자의 언어가 한국어가 아니면, 넣는 글자만 ``lang="ko-KR"`` 로 둘지.
+
+PowerPoint 는 맞춤법 검사 언어와 (테마에 따라) 한글 글꼴을 ``lang`` 으로 고른다 (설계 12 결정 4).
+"""
+
+_MARK = "okdoit-paragraph"
+"""수정하는 동안 문단(``a:p``)에 다는 호출 시작 때의 번호. 저장 전에 뗀다."""
+_SPLIT = "okdoit-split"
+"""문단을 나눌 자리에 잠깐 넣는 ``a:br`` 의 표시 속성. 바꾸기를 마친 뒤 그 자리에서 문단을 나눈다."""
+
+_FORBIDDEN_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_PARAGRAPH_REF = re.compile(r"\[?\s*p?(\d+)\s*\]?", re.IGNORECASE)
+_PARAGRAPH_PREFIX = re.compile(r"\s*\[p\d+\]", re.IGNORECASE)
+_LEVEL = re.compile(r"(?:수준|level|lvl)\s*(\d)|^\s*(\d)\s*(?:수준)?\s*$", re.IGNORECASE)
+_HANGUL = re.compile(r"[ᄀ-ᇿ㄰-㆏가-힣]")
+
+_OVERFLOW_RATIO = 1.3
+_OVERFLOW_CHARS = 20
+"""글자 상자의 글자가 처음보다 이 비율과 글자 수를 모두 넘게 늘면 넘침 경고를 붙인다 (설계 12 결정 5)."""
+
+_KEY_IGNORED = frozenset({"lang", "altLang", "dirty", "err", "noProof", "smtClean", "smtId", "bmk"})
+"""서식 열쇠에서 빼는 ``a:rPr`` 속성. 보이는 모양과 상관없는 표시(언어, 맞춤법 오류 표시 등)다."""
+
+_LINK_TAGS = (f"{{{A}}}hlinkClick", f"{{{A}}}hlinkMouseOver")
+
+
+@dataclass(frozen=True)
+class _Glyph:
+    """문단 보기 글자 하나와 그 출처.
+
+    Attributes:
+        char: 보기 글자 (``_text`` 와 같은 글자).
+        node: 글자가 든 요소 (``a:r``, ``a:br``, 또는 벽 요소).
+        index: ``a:r`` 글자 안의 위치.
+        wall: 고칠 수 없는 글자인지 (필드 결과, 수식 등).
+        key: 서식 열쇠 (같은 서식이면 같은 값).
+        scope: 글자가 든 링크의 관계 ID (링크가 아니면 ``None``).
+    """
+
+    char: str
+    node: etree._Element
+    index: int
+    wall: bool
+    key: Hashable
+    scope: str | None
+
+
+def _glyphs(paragraph: etree._Element) -> list[_Glyph]:
+    """문단을 보기 글자 목록으로 펼친다 (``_text`` 와 글자 하나하나가 맞는다)."""
+    glyphs: list[_Glyph] = []
+    for child in paragraph:
+        if not isinstance(child.tag, str):
+            continue
+        if child.tag == _a("r"):
+            props = child.find(_a("rPr"))
+            t = child.find(_a("t"))
+            key, scope = _format_key(props), _link(props)
+            for i, ch in enumerate((t.text or "") if t is not None else ""):
+                glyphs.append(_Glyph(ch, child, i, False, key, scope))
+        elif child.tag == _a("br"):
+            glyphs.append(
+                _Glyph(LINE_BREAK, child, 0, False, _format_key(child.find(_a("rPr"))), None)
+            )
+        elif child.tag == _a("fld"):
+            t = child.find(_a("t"))
+            for i, ch in enumerate((t.text or "") if t is not None else ""):
+                glyphs.append(_Glyph(ch, child, i, True, ("field",), None))
+        elif child.tag == f"{{{_MC}}}AlternateContent":
+            glyphs.append(_Glyph(WALL, child, 0, True, ("object",), None))
+    return glyphs
+
+
+def _format_key(props: etree._Element | None) -> Hashable:
+    """글자 서식 열쇠: 보이는 모양과 상관없는 속성을 뺀 ``a:rPr`` (링크 포함)."""
+    if props is None:
+        return b""
+    copied = deepcopy(props)
+    for name in _KEY_IGNORED:
+        copied.attrib.pop(name, None)
+    return etree.tostring(copied, method="c14n")
+
+
+def _link(props: etree._Element | None) -> str | None:
+    if props is None:
+        return None
+    link = props.find(_a("hlinkClick"))
+    return link.get(f"{{{_R}}}id", "") if link is not None else None
+
+
+@dataclass
+class _Token:
+    """다시 쓸 run 내용의 한 조각.
+
+    Attributes:
+        kind: ``"c"`` 글자, ``"br"`` 줄바꿈, ``"split"`` 문단을 나눌 자리.
+        char: ``"c"`` 의 글자.
+        korean: 새로 넣은 한글 글자라 ``lang="ko-KR"`` 로 둘지.
+    """
+
+    kind: Literal["c", "br", "split"]
+    char: str = ""
+    korean: bool = False
+
+
+def _text_tokens(text: str, korean: bool) -> list[_Token]:
+    r"""넣을 글자를 토큰으로. ``⏎`` 는 줄바꿈, ``\n`` 은 문단을 나눌 자리."""
+    tokens = []
+    for ch in text:
+        if ch == LINE_BREAK:
+            tokens.append(_Token("br"))
+        elif ch == "\n":
+            tokens.append(_Token("split"))
+        else:
+            tokens.append(_Token("c", ch, korean))
+    return tokens
+
+
+def _needs_korean(run: etree._Element, text: str) -> bool:
+    """``run`` 의 서식을 따라 ``text`` 를 넣을 때 언어를 한국어로 따로 둘지."""
+    if not KOREAN_LANG or not _HANGUL.search(text):
+        return False
+    props = run.find(_a("rPr"))
+    lang = props.get("lang", "") if props is not None else ""
+    return not lang.lower().startswith("ko")
+
+
+def _write_run(run: etree._Element, tokens: list[_Token]) -> None:
+    """토큰을 run 으로 다시 쓴다.
+
+    글자는 원래 run 에 남기고, 줄바꿈은 run 을 나눠 사이에 ``a:br`` 을 넣는다 (같은 서식). 새로 넣은 한글은
+    언어만 바꾼 run 으로 나눈다. 남은 내용이 없으면 run 을 지운다.
+    """
+    props = run.find(_a("rPr"))
+    sequence: list[etree._Element] = []
+    used = False
+    text: list[str] = []
+    korean = False
+
+    def flush() -> None:
+        nonlocal used
+        if not text:
+            return
+        if not korean and not used:
+            target, used = run, True
+        else:
+            target = run.makeelement(_a("r"))
+            target.append(deepcopy(props) if props is not None else target.makeelement(_a("rPr")))
+            if korean:
+                target[0].set("lang", "ko-KR")
+        t = target.find(_a("t"))
+        if t is None:
+            t = etree.SubElement(target, _a("t"))
+        t.text = "".join(text)
+        sequence.append(target)
+        text.clear()
+
+    for token in tokens:
+        if token.kind == "c":
+            if text and token.korean != korean:
+                flush()
+            korean = token.korean
+            text.append(token.char)
+            continue
+        flush()
+        brk = run.makeelement(_a("br"))
+        if token.kind == "split":
+            brk.set(_SPLIT, "1")
+        elif props is not None:
+            brk.append(deepcopy(props))
+        sequence.append(brk)
+    flush()
+    parent = run.getparent()
+    assert parent is not None
+    if run in sequence:
+        k = sequence.index(run)
+        for element in sequence[:k]:
+            run.addprevious(element)
+        previous = run
+        for element in sequence[k + 1 :]:
+            previous.addnext(element)
+            previous = element
+    else:
+        for element in sequence:
+            run.addprevious(element)
+        parent.remove(run)
+
+
+class _Editor:
+    """문단 하나의 글자를 run 단위로 고친다.
+
+    한 문단 안의 여러 바꾸기는 **뒤에서부터** 적용해야 한다 (앞쪽 글자의 위치가 그대로 남도록).
+    ``commit`` 이 바뀐 run 만 XML 로 다시 쓴다.
+    """
+
+    def __init__(self, paragraph: etree._Element, index: int, number: int) -> None:
+        self.glyphs = _glyphs(paragraph)
+        self._index = index
+        self._number = number
+        self._runs: dict[etree._Element, list[_Token]] = {}
+        self._breaks: list[etree._Element] = []  # 지울 a:br
+
+    def _error(self, message: str) -> EditError:
+        return EditError(f"Edit {self._index}: {message}", self._index)
+
+    def _tokens(self, run: etree._Element) -> list[_Token]:
+        if run not in self._runs:
+            t = run.find(_a("t"))
+            self._runs[run] = [_Token("c", ch) for ch in ((t.text or "") if t is not None else "")]
+        return self._runs[run]
+
+    def replace(self, start: int, old: str, new: str) -> None:
+        """``start`` 에서 시작하는 ``old`` 를 ``new`` 로 바꾼다. 달라진 부분만 고친다.
+
+        Raises:
+            EditError: 필드·수식이나 링크 경계에 걸리거나, ``￼`` 를 새로 넣을 때.
+        """
+        span = self.glyphs[start : start + len(old)]
+        ops = diff.diff_ops(old, new, [g.key for g in span], [g.wall for g in span])
+        for _, i1, i2, j1, j2 in reversed(ops):
+            self._change(start + i1, start + i2, new[j1:j2], (start, start + len(old)))
+
+    def insert_end(self, text: str) -> None:
+        """문단 끝에 글자를 넣는다. 마지막 글자의 서식을 따른다."""
+        size = len(self.glyphs)
+        self._change(size, size, text, (0, size))
+
+    def _change(self, begin: int, end: int, text: str, match: tuple[int, int]) -> None:
+        """보기 글자 ``[begin, end)`` 를 ``text`` 로 바꾼다 (``begin == end`` 면 넣기)."""
+        if WALL in text:
+            raise self._error(
+                f"new_text contains {WALL}, which stands for an equation or other object. "
+                "Objects cannot be added."
+            )
+        removed = self.glyphs[begin:end]
+        if any(g.wall for g in removed):
+            raise self._error(
+                f"the text to change in paragraph p{self._number} touches a field (such as a "
+                f"date or slide number) or an object (shown as {WALL}) that cannot be edited. "
+                "Narrow old_text so that it changes only plain text around it."
+            )
+        if len({g.scope for g in removed}) > 1:
+            raise self._error(
+                f"the text to change in paragraph p{self._number} crosses the edge of a link. "
+                "Change the text inside and outside the link separately."
+            )
+        anchor = self._anchor(begin, end, match)
+        if anchor is None:
+            raise self._error(
+                f"there is no plain text next to this position in paragraph p{self._number} "
+                "to take formatting from."
+            )
+        run, position = anchor
+        drop: dict[etree._Element, set[int]] = {}
+        for glyph in removed:
+            if glyph.node.tag == _a("br"):
+                self._breaks.append(glyph.node)
+            else:
+                drop.setdefault(glyph.node, set()).add(glyph.index)
+        inserted = _text_tokens(text, _needs_korean(run, text))
+        for target in {run, *drop}:
+            tokens = self._tokens(target)
+            gone = drop.get(target, set())
+            rebuilt: list[_Token] = []
+            for i, token in enumerate(tokens):
+                if target is run and i == position:
+                    rebuilt.extend(inserted)
+                if i not in gone:
+                    rebuilt.append(token)
+            if target is run and position >= len(tokens):
+                rebuilt.extend(inserted)
+            self._runs[target] = rebuilt
+
+    def _anchor(
+        self, begin: int, end: int, match: tuple[int, int]
+    ) -> tuple[etree._Element, int] | None:
+        """새 글자를 넣을 ``(run, 글자 위치)``. 넣은 글자는 그 run 의 서식을 따른다.
+
+        바꾸기면 바뀌는 첫 글자의 run 에 넣는다 (그 글자가 줄바꿈이면 다음 후보). 넣기면 ``old_text`` 안의
+        이웃 글자를 먼저 따르고 (바로 앞, 없으면 바로 뒤), 없으면 밖의 바로 앞, 바로 뒤 글자 순서로 본다.
+        """
+        low, high = match
+        candidates = [
+            (begin, 0, begin < end),
+            (begin - 1, 1, begin - 1 >= low),
+            (begin, 0, begin < high),
+            (begin - 1, 1, True),
+            (end, 0, True),
+        ]
+        for position, offset, allowed in candidates:
+            if not allowed or not 0 <= position < len(self.glyphs):
+                continue
+            glyph = self.glyphs[position]
+            if not glyph.wall and glyph.node.tag == _a("r"):
+                return glyph.node, glyph.index + offset
+        return None
+
+    def commit(self) -> None:
+        """바뀐 run 을 XML 로 다시 쓰고, 지운 줄바꿈을 뺀다. 비게 된 run 은 지운다."""
+        for brk in self._breaks:
+            parent = brk.getparent()
+            if parent is not None:
+                parent.remove(brk)
+        for run, tokens in self._runs.items():
+            _write_run(run, tokens)
+
+
+def _split(paragraph: etree._Element) -> list[etree._Element]:
+    """바꾸기가 남긴 나눌 자리(``_SPLIT``)에서 문단을 나눈다. 나눈 조각들 (첫 조각은 원래 요소).
+
+    새 문단은 원래 문단의 문단 서식(``a:pPr``)과 문단 끝 서식(``a:endParaRPr``)을 복사한다.
+    """
+    pieces = [paragraph]
+    while True:
+        current = pieces[-1]
+        marker = next((c for c in current if c.tag == _a("br") and c.get(_SPLIT)), None)
+        if marker is None:
+            return pieces
+        new = current.makeelement(_a("p"))
+        props = current.find(_a("pPr"))
+        if props is not None:
+            new.append(deepcopy(props))
+        following = []
+        sibling = marker.getnext()
+        while sibling is not None:
+            following.append(sibling)
+            sibling = sibling.getnext()
+        current.remove(marker)
+        for element in following:
+            new.append(element)
+        end = new.find(_a("endParaRPr"))
+        if end is not None:
+            current.append(deepcopy(end))
+        current.addnext(new)
+        pieces.append(new)
+
+
+def _props_from_end(paragraph: etree._Element) -> etree._Element:
+    """빈 문단에 넣을 run 서식: 문단 끝 서식(``a:endParaRPr``)을 ``a:rPr`` 로 복사한다."""
+    end = paragraph.find(_a("endParaRPr"))
+    props = paragraph.makeelement(_a("rPr"))
+    if end is not None:
+        props.attrib.update(end.attrib)
+        for child in end:
+            props.append(deepcopy(child))
+    return props
+
+
+def _props_like(paragraph: etree._Element) -> etree._Element:
+    """새 문단의 run 서식: 기준 문단의 첫 run 서식 (링크는 빼고), 없으면 문단 끝 서식."""
+    run = paragraph.find(_a("r"))
+    props = run.find(_a("rPr")) if run is not None else None
+    if props is None:
+        return _props_from_end(paragraph)
+    copied = deepcopy(props)
+    for child in list(copied):
+        if child.tag in _LINK_TAGS:
+            copied.remove(child)
+    return copied
+
+
+def _check_new_text(index: int, text: str) -> None:
+    if _FORBIDDEN_CHARS.search(text):
+        raise EditError(f"Edit {index}: new_text contains control characters.", index)
+    if WALL in text:
+        raise EditError(
+            f"Edit {index}: new_text contains {WALL}, which stands for an equation or other "
+            "object. Objects cannot be added.",
+            index,
+        )
+
+
+def _level(index: int, style: str | None) -> int:
+    """``style`` 의 글머리 수준 (``"수준 2"`` → 1, 0부터)."""
+    match = _LEVEL.search(style or "")
+    value = int(match.group(1) or match.group(2)) if match else 0
+    if not 1 <= value <= 9:
+        raise EditError(
+            f'Edit {index}: in PowerPoint, style sets only the bullet level, such as "수준 2" '
+            "(1 to 9).",
+            index,
+        )
+    return value - 1
+
+
+def _set_lvl(paragraph: etree._Element, level: int) -> None:
+    props = paragraph.find(_a("pPr"))
+    if props is None:
+        if level == 0:
+            return
+        props = paragraph.makeelement(_a("pPr"))
+        paragraph.insert(0, props)
+    if level == 0:
+        props.attrib.pop("lvl", None)
+    else:
+        props.set("lvl", str(level))
+
+
+def _snip(text: str) -> str:
+    return _shorten(text, 60)

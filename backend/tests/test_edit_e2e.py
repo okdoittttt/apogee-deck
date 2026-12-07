@@ -13,6 +13,7 @@ from app.api.schemas import ToolStep
 from app.core.config import Settings
 from app.documents.editing import service as editing
 from app.documents.editing.docx import DocxDocument, W
+from app.documents.editing.pptx import PptxDocument
 from app.documents.editing.text import Edit
 from app.orchestration import runtime
 from app.orchestration.events import Finished, StepRecorder, ToolFinished, ToolStarted
@@ -372,13 +373,21 @@ async def test_docx_bundle7_document_elements_request(monkeypatch):
 PPTX = (Path(__file__).parent / "fixtures" / "deck-ko.pptx").read_bytes()
 
 
-async def test_pptx_view_then_edit_is_refused(monkeypatch):
+async def test_pptx_view_then_edit(monkeypatch):
     source = source_doc(
         kind="pptx",
         filename="deck-ko.pptx",
         mime_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
     )
     session, storage = install_tools(monkeypatch, document_tools, source, PPTX)
+
+    def schedule(*args):
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(None)
+        session.later.append("ready")
+        return future
+
+    monkeypatch.setattr(editing.documents, "schedule_parse", schedule)
 
     events, _ = await run(
         monkeypatch,
@@ -389,8 +398,15 @@ async def test_pptx_view_then_edit_is_refused(monkeypatch):
     assert '=== 슬라이드 3 [id 260] · 레이아웃 "Comparison" ===' in viewed.output
     assert "[p16] (제목) 평일과 주말 비교" in viewed.output
 
-    args = {"document_id": str(source.id), "edits": [{"old_text": "평일", "new_text": "주중"}]}
+    args = {
+        "document_id": str(source.id),
+        "edits": [{"old_text": "평일과 주말", "new_text": "주중과 주말", "paragraph": "p16"}],
+    }
     events, _ = await run(monkeypatch, request("edit_document", args))
     finished = next(e for e in events if isinstance(e, ToolFinished))
-    assert finished.status == "error" and "PowerPoint (PPTX)" in finished.output
-    assert session.added == [] and storage.objects[source.storage_key] == PPTX
+    assert finished.status == "done"
+    assert finished.documents[0]["filename"] == "deck-ko (수정 2).pptx"
+    (doc,) = session.added
+    revised = PptxDocument.from_bytes(storage.objects[doc.storage_key])
+    assert "[p16] (제목) 주중과 주말 비교" in revised.view(16, 1).text
+    assert storage.objects[source.storage_key] == PPTX

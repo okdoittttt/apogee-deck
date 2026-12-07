@@ -217,8 +217,7 @@ PPTX_VIEW_LEGEND = (
     f"other objects. {LINE_BREAK} is a line break inside the paragraph and {WALL} an object such "
     "as an equation; field values such as dates or slide numbers cannot be edited. Empty "
     "paragraphs are not shown but keep their number, and date, footer and slide number "
-    "placeholders are left out. PowerPoint presentations can only be viewed for now: "
-    "edit_document cannot change them yet."
+    "placeholders are left out."
 )
 """PPTX 보기 결과 끝에 붙이는 범례."""
 
@@ -267,11 +266,12 @@ def make_view_document_for_edit(settings: Settings) -> BaseTool:
         """Show a document attached to this conversation with line or paragraph numbers.
 
         Use it before editing when the user asks you to change, fix, add to or remove
-        something from an attached TXT, MD, CSV or Word (DOCX) document, to find the exact
+        something from an attached TXT, MD, CSV, Word (DOCX) or PowerPoint (PPTX) document, to
+        find the exact
         text to put in edit_document. Text files are shown by line ("[L12] text"); Word
         documents are shown by paragraph ("[p12] text"), including table cells, headers and
         footers. PowerPoint (PPTX) presentations are shown slide by slide with paragraph
-        numbers, including tables and speaker notes; they can be viewed but not edited yet.
+        numbers, including tables and speaker notes.
         The "[L12] " / "[p12] " prefixes are only labels: never include them in
         old_text. Long documents are shown in parts; the result tells you the start value to
         continue from. In a long document, set query to see only the lines or paragraphs that
@@ -300,7 +300,6 @@ def make_view_document_for_edit(settings: Settings) -> BaseTool:
                 _storage(),
                 document_id=document_id,
                 conversation_id=_conversation_id(config),
-                view_only=True,
             )
         source = loaded.source
         header = (
@@ -437,9 +436,11 @@ class DocumentEdit(BaseModel):
         description=(
             "What to do. The fields each kind uses are in brackets (? = optional). "
             "replace (default, the only kind for text files) [old_text, new_text, replace_all?, "
-            "paragraph?]: replace old_text with new_text; in Word documents, an empty old_text "
-            "with paragraph fills that empty paragraph (such as an empty table cell). "
-            "The other kinds are for Word documents only. "
+            "paragraph?]: replace old_text with new_text; in Word and PowerPoint documents, an "
+            "empty old_text with paragraph fills that empty paragraph (such as an empty table "
+            "cell or placeholder). PowerPoint presentations also take merge, insert_paragraph, "
+            "delete_paragraph (each within the same text box) and set_style with a bullet level "
+            'such as "수준 2" as style; the other kinds are for Word documents only. '
             "Paragraphs: merge [paragraph] joins it with the next paragraph; insert_paragraph "
             "[paragraph, position, new_text, style?]; insert_markdown [paragraph (not in a "
             "table), position, new_text] adds Markdown content such as headings, lists, tables "
@@ -472,7 +473,7 @@ class DocumentEdit(BaseModel):
             "Exact text copied from the view, without the [L12] / [p12] labels or the tracked "
             "change marks {+ +} / {- -}. It must appear exactly once unless replace_all is "
             "true: include nearby words to make it unique. In text files it may span several "
-            "lines; in Word documents it must stay inside one paragraph."
+            "lines; in Word and PowerPoint documents it must stay inside one paragraph."
         ),
     )
     new_text: str = Field(
@@ -642,7 +643,7 @@ def _format_revision(revision: editing.Revision) -> str:
             "accept or reject each one in Word, and the view shows them as {+ +} / {- -}."
         )
     lines.append("Changes:")
-    docx = revision.kind == "docx"
+    docx = revision.kind in ("docx", "pptx")  # 문단 번호로 본다
     for change in revision.changes:
         if change.kind != "replace":
             lines.append(f"{change.index}. {change.note}")
@@ -712,9 +713,12 @@ def make_edit_document(settings: Settings) -> BaseTool:
         config: RunnableConfig,
         track_changes: bool | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        """Edit a TXT, MD, CSV or Word (DOCX) document attached to this conversation.
+        """Edit a TXT, MD, CSV, Word (DOCX) or PowerPoint (PPTX) document in this conversation.
 
-        Text files are changed by replacing text. Word documents keep their formatting (bold,
+        Text files are changed by replacing text. PowerPoint presentations keep their
+        formatting and layout: you can change the text of slides, tables and speaker notes
+        and add, delete, merge or re-level paragraphs inside a text box, but not add or
+        remove slides, shapes, charts or SmartArt. Word documents keep their formatting (bold,
         colors, tables, images, headers): replace changes only the replaced characters, and the
         other kinds of edits (see op) change paragraphs, sections, tables, comments, tracked
         changes, images, footnotes, headers and footers, the table of contents and the
@@ -725,7 +729,8 @@ def make_edit_document(settings: Settings) -> BaseTool:
         which the user can download, and returns its new document_id. Put all the changes
         the user asked for into one call (one call makes one new version). Look at the
         document first (view_document_for_edit, or the attached text) and copy old_text
-        exactly; for Word documents always use view_document_for_edit, because the attached
+        exactly; for Word and PowerPoint documents always use view_document_for_edit, because
+        the attached
         text is a converted copy that does not match the file exactly. Edits are applied in
         order. An edit that cannot be applied is skipped and the result explains why, while
         the other edits are saved; if none can be applied, nothing is saved. Always edit the
