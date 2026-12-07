@@ -16,7 +16,6 @@ r"""DOCX 의 수정 로직. ZIP 안의 XML 을 lxml 로 직접 고친다.
 DB 와 저장소를 모르는 순수 함수라 테스트하기 쉽다.
 """
 
-import io
 import re
 import zipfile
 from collections.abc import Iterator, Mapping, Sequence
@@ -29,6 +28,7 @@ from typing import Any, Literal
 from lxml import etree
 
 from app.documents.editing import docx_objects as obj
+from app.documents.editing import ooxml
 from app.documents.editing.docx_objects import ImageData
 from app.documents.editing.text import (
     EDIT_OPS,
@@ -48,14 +48,11 @@ W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 """WordprocessingML 네임스페이스."""
 
 _R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-_PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
+_PKG_REL = ooxml.PKG_REL
 _MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 _MATH = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
-_REL_OFFICE_DOCUMENT = (
-    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
-)
-_REL_BASE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+_REL_BASE = ooxml.REL_BASE
 W14 = "http://schemas.microsoft.com/office/word/2010/wordml"
 W15 = "http://schemas.microsoft.com/office/word/2012/wordml"
 W16CID = "http://schemas.microsoft.com/office/word/2016/wordml/cid"
@@ -70,7 +67,7 @@ _COMMENTS_EXTENDED_TYPE = (
     "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml"
 )
 _PARA_ID = f"{{{W14}}}paraId"
-_CONTENT_TYPES = "http://schemas.openxmlformats.org/package/2006/content-types"
+_CONTENT_TYPES = ooxml.CONTENT_TYPES
 _COMMENTS_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"
 _STYLES_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"
 _NUMBERING_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"
@@ -1055,44 +1052,17 @@ def _flatten(
 # --- 패키지 ---------------------------------------------------------------------------------------
 
 
+_NOUN = "Word document"
+"""오류 메시지에 쓰는 형식 이름."""
+
+
 def _parse_xml(data: bytes) -> etree._Element:
-    parser = etree.XMLParser(
-        resolve_entities=False, no_network=True, huge_tree=False, remove_blank_text=False
-    )
-    try:
-        return etree.fromstring(data, parser)
-    except etree.XMLSyntaxError as exc:
-        raise EditError("This Word document is damaged and cannot be edited.") from exc
+    return ooxml.parse_xml(data, _NOUN)
 
 
-_DECLARATION = re.compile(rb"^\s*<\?xml[^>]*\?>\s*")
-
-
-def _serialize(root: etree._Element, original: bytes) -> bytes:
-    """XML 을 원본의 선언(``<?xml … standalone="yes"?>``)을 그대로 붙여 쓴다."""
-    match = _DECLARATION.match(original)
-    head = match.group(0) if match else b""
-    return head + etree.tostring(root, encoding="UTF-8", xml_declaration=False)
-
-
-def _resolve(base: str, target: str) -> str:
-    """관계(rels)의 대상 경로를 ZIP 항목 이름으로 바꾼다."""
-    if target.startswith("/"):
-        return target.lstrip("/")
-    folder = base.rsplit("/", 1)[0] if "/" in base else ""
-    parts = [p for p in folder.split("/") if p]
-    for piece in target.split("/"):
-        if piece == "..":
-            if parts:
-                parts.pop()
-        elif piece and piece != ".":
-            parts.append(piece)
-    return "/".join(parts)
-
-
-def _rels_name(part: str) -> str:
-    folder, _, name = part.rpartition("/")
-    return f"{folder}/_rels/{name}.rels" if folder else f"_rels/{name}.rels"
+_serialize = ooxml.serialize
+_resolve = ooxml.resolve
+_rels_name = ooxml.rels_name
 
 
 @dataclass(frozen=True)
@@ -1163,14 +1133,9 @@ class DocxDocument:
         Raises:
             EditError: ZIP·XML 이 깨졌거나, 본문을 찾을 수 없거나, 매크로가 든 문서(``.docm``)일 때.
         """
-        try:
-            with zipfile.ZipFile(io.BytesIO(data)) as zf:
-                entries = [(info, zf.read(info)) for info in zf.infolist()]
-        except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError) as exc:
-            raise EditError("This Word document is damaged and cannot be edited.") from exc
+        entries = ooxml.read_entries(data, _NOUN)
         contents = {info.filename: body for info, body in entries}
-        content_types = contents.get("[Content_Types].xml", b"")
-        if b"macroEnabled" in content_types or "word/vbaProject.bin" in contents:
+        if ooxml.has_macros(contents):
             raise EditError(
                 "This Word document contains macros (.docm), which cannot be edited for safety."
             )
@@ -1183,13 +1148,9 @@ class DocxDocument:
 
     @staticmethod
     def _main_part(contents: dict[str, bytes]) -> str:
-        rels = contents.get("_rels/.rels")
-        if rels is not None:
-            for rel in _parse_xml(rels).iter(f"{{{_PKG_REL}}}Relationship"):
-                if rel.get("Type") == _REL_OFFICE_DOCUMENT:
-                    name = _resolve("", rel.get("Target", ""))
-                    if name in contents:
-                        return name
+        main = ooxml.main_part(contents, _NOUN)
+        if main is not None:
+            return main
         if "word/document.xml" in contents:
             return "word/document.xml"
         raise EditError("This file does not look like a Word document, so it cannot be edited.")
@@ -1197,16 +1158,7 @@ class DocxDocument:
     @staticmethod
     def _relationships(part: str, contents: dict[str, bytes]) -> dict[str, tuple[str, str]]:
         """부분의 관계 ``{rId: (종류, ZIP 항목 이름)}``. 외부 링크는 뺀다."""
-        rels = contents.get(_rels_name(part))
-        if rels is None:
-            return {}
-        result = {}
-        for rel in _parse_xml(rels).iter(f"{{{_PKG_REL}}}Relationship"):
-            if rel.get("TargetMode") == "External":
-                continue
-            kind = rel.get("Type", "").removeprefix(_REL_BASE)
-            result[rel.get("Id", "")] = (kind, _resolve(part, rel.get("Target", "")))
-        return result
+        return ooxml.relationships(part, contents, _NOUN)
 
     @classmethod
     def _header_footer_parts(
@@ -5591,23 +5543,20 @@ class DocxDocument:
         Returns:
             저장할 DOCX 파일 내용.
         """
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w") as zf:
-            for info, data in self._entries:
-                if info.filename in self._removed:
-                    continue
-                if info.filename in self._dirty:
-                    data = _serialize(self._roots[info.filename], data)
-                zf.writestr(info, data, compress_type=info.compress_type)
-            for name, root in self._roots.items():  # 이번에 새로 만든 부분 (예: 메모)
-                if name not in self._data:
-                    data = _serialize(
-                        root, b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
-                    )
-                    zf.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
-            for name, data in self._media.items():  # 이번에 넣은 그림 파일
-                zf.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
-        return buffer.getvalue()
+        changed = {
+            name: _serialize(self._roots[name], self._data[name])
+            for name in self._dirty
+            if name in self._data
+        }
+        added = [  # 이번에 새로 만든 부분 (예: 메모), 그다음 이번에 넣은 그림 파일
+            (name, _serialize(root, ooxml.NEW_DECLARATION))
+            for name, root in self._roots.items()
+            if name not in self._data
+        ]
+        added += self._media.items()
+        return ooxml.write_entries(
+            self._entries, changed=changed, removed=self._removed, added=added
+        )
 
 
 _RUN_PROP_ORDER = [

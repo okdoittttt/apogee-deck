@@ -37,6 +37,7 @@ from markdown_it import MarkdownIt
 from markdown_it.tree import SyntaxTreeNode
 from mdit_py_plugins.footnote import footnote_plugin
 
+from app.documents.editing import ooxml
 from app.documents.editing.docx import (
     LINE_BREAK,
     DocxDocument,
@@ -50,11 +51,11 @@ from app.documents.editing.docx_objects import IMAGE_MARKER, NOTE_MARKER, ImageD
 from app.documents.editing.text import EditError
 
 _R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-_PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
-_CT = "http://schemas.openxmlformats.org/package/2006/content-types"
-_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+_PKG_REL = ooxml.PKG_REL
+_CT = ooxml.CONTENT_TYPES
+_REL = ooxml.REL_BASE
 _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
-_DECLARATION = b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+_DECLARATION = ooxml.NEW_DECLARATION
 _FONT = "맑은 고딕"
 _MONO = "Courier New"
 _TEXT_WIDTH = 11906 - 2 * 1440
