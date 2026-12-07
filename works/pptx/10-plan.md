@@ -224,8 +224,8 @@ flowchart TB
 
 ## 6. 다음 할 일
 
-1. 0단계: 시험 문서와 확인 환경 (🔍 PowerPoint 로 만든 파일, Quick Look 확인).
-2. 1단계 설계 초안 `works/pptx/11-foundation.md` 작성.
+1. ~~0단계: 시험 문서~~ ✅ · ~~1단계 설계·구현~~ ✅ (손 확인만 남음: 앱에서 실제 모델로 PPTX 보기).
+2. 2단계(글자 수정) 설계: `docx.py` 의 글자 알고리즘을 PPTX 와 같이 쓸지 정하고(결정 3) `12-text-edit.md` 작성.
 
 ---
 
@@ -237,3 +237,10 @@ flowchart TB
 - 결정 1(순서: 기반 → 수정 → 생성 → 고도화) 확정. 품질은 ① 파일을 다루는 코드 ② 템플릿 ③ 내용 세 층으로 보고 ①부터 만든다.
 - 이 계획 파일 작성.
 - 1단계 설계 초안 `11-foundation.md` 작성 (0단계 포함, 정할 것 8개). 이 맥에 PowerPoint 가 설치돼 있는 것을 확인했다 → 시험 문서를 PowerPoint 로 만들고, 수정본을 PowerPoint 로 열어 확인할 수 있다 (라이선스 확인 필요).
+- 시험 문서: 사용자가 PowerPoint 로 저장한 덱을 `backend/tests/fixtures/deck-ko.pptx` 로 넣었다. PowerPoint 는 저장할 때 슬라이드 파일 이름을 화면 순서대로 다시 매겨서, "파일 번호 ≠ 화면 순서" 는 테스트 안에서 목록 순서를 바꿔 만든다. python-pptx 원본은 쓰지 않는다.
+- 1단계 구현 (커밋 전):
+  - `ooxml.py` 로 패키지 계층 분리 (커밋 `d320e7d`, DOCX 동작 그대로).
+  - `pptx.py`: 열기, 화면 순서·ID·레이아웃·숨김, 도형 훑기(자리표시자 종류, 3겹 그룹, 표 병합 칸 건너뛰기, 그림·차트·SmartArt 설명 줄, 노트, `mc:AlternateContent`), 보기(`start`·`query`·`slide`, 슬라이드 머리 줄, 설명 줄은 뒤 문단과 함께 넘겨 나눠 볼 때 겹치지 않음), 구조 검사 9가지(`presentation_problems`, 원본 기준 `check_saved`).
+  - 연결: `VIEWABLE_KINDS`, `load_editable(view_only=True)`, `EditablePptx`, 보기 도구의 `slide` 인자와 `PPTX_VIEW_LEGEND`. `edit_document` 에 PPTX 를 주면 "아직 볼 수만 있다" 오류.
+  - 설계와 달라진 점: 날짜·번호 **자리표시자**만 숨긴다. 시험 문서처럼 필드가 든 **텍스트 상자**는 보인다 (사용자가 만든 상자라 지울 일이 있을 수 있다). 도형 이름은 기본 이름이어도 늘 보여준다 (규칙이 단순하고 위치를 찾기 쉽다). XML 부분은 `[Content_Types].xml` 에 Override 로 등록돼야 통과한다 (확장자 기본값 `application/xml` 로는 PowerPoint 가 무엇인지 모른다, `customXml/` 은 예외).
+  - 테스트 1,020개 통과 (새로 39개), `make lint` 통과.

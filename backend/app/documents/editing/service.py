@@ -36,6 +36,7 @@ from app.documents.editing import text
 from app.documents.editing.docx import DEFAULT_AUTHOR, DocxDocument
 from app.documents.editing.docx_create import build_docx
 from app.documents.editing.docx_objects import ImageData
+from app.documents.editing.pptx import PptxDocument
 from app.documents.editing.text import Change, Edit, EditError, TextShape
 from app.documents.formats import MIME_TYPES, DocumentKind, safe_filename
 from app.documents.service import storage_key
@@ -46,6 +47,9 @@ TEXT_KINDS = frozenset({DocumentKind.TXT, DocumentKind.MD, DocumentKind.CSV})
 
 EDITABLE_KINDS = TEXT_KINDS | {DocumentKind.DOCX}
 """지금 고칠 수 있는 형식."""
+
+VIEWABLE_KINDS = EDITABLE_KINDS | {DocumentKind.PPTX}
+"""보기 도구(``view_document_for_edit``)로 볼 수 있는 형식. PowerPoint 는 아직 볼 수만 있다."""
 
 NEW_DOCUMENT_KINDS = {
     "txt": DocumentKind.TXT,
@@ -254,9 +258,27 @@ class EditableDocx:
     document: DocxDocument
 
 
+@dataclass(frozen=True)
+class EditablePptx:
+    """볼 PPTX 발표자료와 그 원본을 연 것 (아직 고칠 수는 없다).
+
+    Attributes:
+        source: 볼 문서 행 (본문 ``content`` 는 읽지 않았다).
+        document: 원본 바이트로 연 PPTX.
+    """
+
+    source: Document
+    document: PptxDocument
+
+
 async def load_editable(
-    session: AsyncSession, storage: ObjectStorage, *, document_id: str, conversation_id: str
-) -> EditableText | EditableDocx:
+    session: AsyncSession,
+    storage: ObjectStorage,
+    *,
+    document_id: str,
+    conversation_id: str,
+    view_only: bool = False,
+) -> EditableText | EditableDocx | EditablePptx:
     """고칠 문서를 확인하고 원본 바이트를 형식에 맞게 연다.
 
     지금 대화에 붙은 문서(이전 수정본 포함)만 고칠 수 있다. 프로젝트 문서는 아직 고치지 않는다.
@@ -270,14 +292,15 @@ async def load_editable(
         storage: 첨부 저장소.
         document_id: 고칠 문서 ID (모델이 넘긴 값).
         conversation_id: 지금 대화 ID (서버가 정한 값).
+        view_only: 보기만 할지. 참이면 아직 볼 수만 있는 형식(PPTX)도 연다.
 
     Returns:
-        텍스트 형식이면 ``EditableText``, DOCX 면 ``EditableDocx``.
+        텍스트 형식이면 ``EditableText``, DOCX 면 ``EditableDocx``, PPTX(``view_only``)면 ``EditablePptx``.
 
     Raises:
         EditError: 문서가 없거나 다른 대화·프로젝트의 문서일 때, 고칠 수 없는 형식이거나 준비되지
             않았을 때, 원본이 저장소에서 지워졌을 때, 원본을 열 수 없을 때 (텍스트: 줄바꿈이 섞였거나
-            UTF-8 이 아님, DOCX: 손상·매크로).
+            UTF-8 이 아님, DOCX·PPTX: 손상·매크로). PPTX 를 ``view_only`` 없이 열 때.
     """
     doc_id, conv_id = _parse_id(document_id), _parse_id(conversation_id)
     if doc_id is None or conv_id is None:
@@ -293,7 +316,13 @@ async def load_editable(
     )
     if source is None:
         raise _not_found(document_id)
-    if source.kind not in EDITABLE_KINDS:
+    if source.kind == DocumentKind.PPTX and not view_only:
+        raise EditError(
+            "Editing PowerPoint (PPTX) presentations is not supported yet; they can only be "
+            "viewed with view_document_for_edit. Tell the user that the presentation cannot be "
+            "changed yet."
+        )
+    if source.kind not in VIEWABLE_KINDS:
         raise EditError(
             f"Editing {source.kind.upper()} documents is not supported yet. Only TXT, MD, CSV "
             "and Word (DOCX) documents can be edited."
@@ -312,6 +341,8 @@ async def load_editable(
         ) from exc
     if source.kind == DocumentKind.DOCX:
         return EditableDocx(source, DocxDocument.from_bytes(data))
+    if source.kind == DocumentKind.PPTX:
+        return EditablePptx(source, PptxDocument.from_bytes(data))
     decoded, shape = text.decode(data)
     return EditableText(source, decoded, shape)
 

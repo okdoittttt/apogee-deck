@@ -365,3 +365,32 @@ async def test_docx_bundle7_document_elements_request(monkeypatch):
     assert "(그림 g2 · 3.0×1.5cm · 대체 글자 '회사 로고')" in view
     assert "(바닥글 1) 1 / 1" in view and "(목차) 지역별 매출" in view
     assert revised.properties()["title"] == "2024 하반기 영업 보고"
+
+
+# --- PPTX (보기만) -------------------------------------------------------------------------------
+
+PPTX = (Path(__file__).parent / "fixtures" / "deck-ko.pptx").read_bytes()
+
+
+async def test_pptx_view_then_edit_is_refused(monkeypatch):
+    source = source_doc(
+        kind="pptx",
+        filename="deck-ko.pptx",
+        mime_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    )
+    session, storage = install_tools(monkeypatch, document_tools, source, PPTX)
+
+    events, _ = await run(
+        monkeypatch,
+        request("view_document_for_edit", {"document_id": str(source.id), "slide": 3}),
+    )
+    viewed = next(e for e in events if isinstance(e, ToolFinished))
+    assert viewed.status == "done"
+    assert '=== 슬라이드 3 [id 260] · 레이아웃 "Comparison" ===' in viewed.output
+    assert "[p16] (제목) 평일과 주말 비교" in viewed.output
+
+    args = {"document_id": str(source.id), "edits": [{"old_text": "평일", "new_text": "주중"}]}
+    events, _ = await run(monkeypatch, request("edit_document", args))
+    finished = next(e for e in events if isinstance(e, ToolFinished))
+    assert finished.status == "error" and "PowerPoint (PPTX)" in finished.output
+    assert session.added == [] and storage.objects[source.storage_key] == PPTX

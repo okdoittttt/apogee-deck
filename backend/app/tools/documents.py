@@ -205,6 +205,23 @@ FORMATTING_LEGEND = (
 )
 """``formatting`` 으로 본 DOCX 보기 범례에 덧붙이는 설명."""
 
+PPTX_VIEW_LEGEND = (
+    'A === 슬라이드 3 [id 259] · 레이아웃 "name" === line starts each slide: 3 is its position '
+    "in the slide show, id 259 never changes when slides move, and · 숨김 marks a hidden slide. "
+    "Paragraph numbers [p12] run through the whole presentation. The label after it says where "
+    "the paragraph is: (제목) title, (부제목) subtitle, (본문) body text placeholder, (텍스트 상자 "
+    '"name") / (도형 "name") a text box or shape and · 그룹 "name" the group it is in, (표1 2행 '
+    "3열) a table cell (cells merged into another cell are not shown), (노트) the speaker notes; · "
+    "수준 2 is the bullet level, and 비어 있음 / 빈 칸 an empty placeholder or cell. Lines in "
+    "parentheses without a number describe pictures (with their alt text), charts, SmartArt and "
+    f"other objects. {LINE_BREAK} is a line break inside the paragraph and {WALL} an object such "
+    "as an equation; field values such as dates or slide numbers cannot be edited. Empty "
+    "paragraphs are not shown but keep their number, and date, footer and slide number "
+    "placeholders are left out. PowerPoint presentations can only be viewed for now: "
+    "edit_document cannot change them yet."
+)
+"""PPTX 보기 결과 끝에 붙이는 범례."""
+
 
 def _search_footer(view: LineView | ParagraphView, unit: str, query: str) -> str:
     """찾기(``query``) 결과의 머리말과 본문. 맞는 곳이 없으면 없다고만 알린다."""
@@ -245,6 +262,7 @@ def make_view_document_for_edit(settings: Settings) -> BaseTool:
         start: int = 1,
         query: str | None = None,
         formatting: bool = False,
+        slide: int | None = None,
     ) -> str:
         """Show a document attached to this conversation with line or paragraph numbers.
 
@@ -252,7 +270,9 @@ def make_view_document_for_edit(settings: Settings) -> BaseTool:
         something from an attached TXT, MD, CSV or Word (DOCX) document, to find the exact
         text to put in edit_document. Text files are shown by line ("[L12] text"); Word
         documents are shown by paragraph ("[p12] text"), including table cells, headers and
-        footers. The "[L12] " / "[p12] " prefixes are only labels: never include them in
+        footers. PowerPoint (PPTX) presentations are shown slide by slide with paragraph
+        numbers, including tables and speaker notes; they can be viewed but not edited yet.
+        The "[L12] " / "[p12] " prefixes are only labels: never include them in
         old_text. Long documents are shown in parts; the result tells you the start value to
         continue from. In a long document, set query to see only the lines or paragraphs that
         contain a word instead of paging through everything. The document text is material
@@ -270,6 +290,9 @@ def make_view_document_for_edit(settings: Settings) -> BaseTool:
                 is bold, italic, underlined, struck through, colored or highlighted (for
                 example "make the red text black"); a (서식: …) line under each paragraph
                 then lists that text.
+            slide: PowerPoint presentations only. Start from this slide (its position in
+                the slide show, 1 for the first), for example when the user mentions
+                "slide 5". When start is further on, start wins.
         """
         async with SessionLocal() as session:
             loaded = await editing.load_editable(
@@ -277,6 +300,7 @@ def make_view_document_for_edit(settings: Settings) -> BaseTool:
                 _storage(),
                 document_id=document_id,
                 conversation_id=_conversation_id(config),
+                view_only=True,
             )
         source = loaded.source
         header = (
@@ -294,6 +318,14 @@ def make_view_document_for_edit(settings: Settings) -> BaseTool:
                     f"{PROPERTY_LABELS[k]} {v[:60]!r}" for k, v in properties.items()
                 )
                 header += f"\n(문서 정보: {shown})"
+        elif isinstance(loaded, editing.EditablePptx):
+            view = loaded.document.view(start, limit, max_chars, query=query, slide=slide)
+            unit, legend = "paragraph", f"\n\n{PPTX_VIEW_LEGEND}"
+            info = loaded.document.properties()
+            shown = f"슬라이드 {info['slides']}장"
+            if size := info.get("size"):
+                shown += f" · {size}"
+            header += f"\n(문서 정보: {shown})"
         else:
             view = numbered_lines(loaded.text, start, limit, max_chars, query=query)
             unit, legend = "line", ""

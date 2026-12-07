@@ -474,3 +474,53 @@ async def test_view_docx_shows_empty_table_cells(monkeypatch):
     (doc,) = session.added
     revised = DocxDocument.from_bytes(storage.objects[doc.storage_key])
     assert "[p18] (표1 5행 2열) (빈 칸)" in revised.view(1, 100).text
+
+
+# --- PPTX (보기만) -------------------------------------------------------------------------------
+
+PPTX = (Path(__file__).parent / "fixtures" / "deck-ko.pptx").read_bytes()
+
+
+def install_pptx(monkeypatch):
+    source = source_doc(
+        kind="pptx", filename="자전거 현황.pptx", mime_type="application/vnd.ms-powerpoint"
+    )
+    session, storage = install_tools(monkeypatch, document_tools, source, PPTX)
+    return source, session, storage
+
+
+async def test_view_pptx_by_slide(monkeypatch):
+    source, _, _ = install_pptx(monkeypatch)
+    tool = document_tools.make_view_document_for_edit(Settings(document_edit_view_max_lines=5))
+    out = await tool.ainvoke({"document_id": str(source.id)}, config=CONFIG)
+    assert (
+        f"(document_id: {source.id}, PPTX, revision 1)\n(문서 정보: 슬라이드 10장 · 16:9)\n" in out
+    )
+    assert "Paragraphs 1-5 of 101. Call again with start=6 to see more." in out
+    assert '=== 슬라이드 1 [id 256] · 레이아웃 "Title Slide" ===\n[p1] (제목) 우리 동네' in out
+    assert out.endswith(document_tools.PPTX_VIEW_LEGEND)
+
+
+async def test_view_pptx_slide_and_query(monkeypatch):
+    source, _, _ = install_pptx(monkeypatch)
+    tool = document_tools.make_view_document_for_edit(Settings(document_edit_view_max_lines=3))
+    out = await tool.ainvoke({"document_id": str(source.id), "slide": 9}, config=CONFIG)
+    assert '=== 슬라이드 9 [id 265] · 레이아웃 "Title and Content" · 숨김 ===' in out
+    assert "[p85] (제목) 예비 자료: 집계 기준" in out
+
+    found = await tool.ainvoke({"document_id": str(source.id), "query": "QR 스캔"}, config=CONFIG)
+    assert "No paragraph contains 'QR 스캔'" in found  # SmartArt 설명 줄은 찾지 않는다
+
+    missing = await failure(tool, {"document_id": str(source.id), "slide": 12})
+    assert "There is no slide 12; the presentation has 10 slides." in missing
+
+
+async def test_edit_pptx_is_refused_and_points_to_view(monkeypatch):
+    source, session, _ = install_pptx(monkeypatch)
+    tool = document_tools.make_edit_document(Settings())
+    message = await failure(
+        tool,
+        {"document_id": str(source.id), "edits": [{"old_text": "다음 단계", "new_text": "앞으로"}]},
+    )
+    assert "Editing PowerPoint (PPTX) presentations is not supported yet" in message
+    assert session.added == []

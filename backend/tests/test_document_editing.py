@@ -119,10 +119,15 @@ async def test_not_found(document_id):
         )
 
 
-@pytest.mark.parametrize("kind", ["pdf", "xlsx", "pptx", "hwp"])
+@pytest.mark.parametrize("kind", ["pdf", "xlsx", "hwp"])
 async def test_unsupported_kind(kind):
     with pytest.raises(EditError, match=f"Editing {kind.upper()} documents is not supported"):
         await revise(source_doc(kind=kind), b"x", [Edit("x", "y")])
+
+
+async def test_pptx_can_only_be_viewed():
+    with pytest.raises(EditError, match=r"PowerPoint \(PPTX\) presentations is not supported yet"):
+        await revise(source_doc(kind="pptx"), b"x", [Edit("x", "y")])
 
 
 @pytest.mark.parametrize("status", ["processing", "failed"])

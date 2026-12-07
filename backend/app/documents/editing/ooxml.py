@@ -215,3 +215,76 @@ def write_entries(
         for name, data in added:
             zf.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
     return buffer.getvalue()
+
+
+# --- 구조 검사 -------------------------------------------------------------------------------------
+
+_MARKER = re.compile(rb"\sokdoit-[\w-]+=")
+"""수정하는 동안 우리가 다는 임시 속성 (``okdoit-paragraph="3"`` 등). 저장한 파일에 남으면 안 된다."""
+
+
+def package_problems(contents: Mapping[str, bytes]) -> set[str]:
+    """형식과 상관없는 패키지 구조 문제를 찾는다.
+
+    - XML 부분(``.xml``·``.rels``)이 모두 읽히는지.
+    - 내부 관계의 대상 파일이 있는지.
+    - 모든 부분이 ``[Content_Types].xml`` 에 등록됐는지. XML 부분은 이름(Override)으로, 나머지는 확장자로도
+      된다 (``customXml/`` 아래는 확장자로 된다).
+    - 우리가 단 임시 속성(``okdoit-…``)이 남지 않았는지.
+
+    문제는 같은 문제면 늘 같은 글자로 쓴다 (원본과 비교해 새로 생긴 문제만 고르기 위해).
+
+    Args:
+        contents: ZIP 항목 이름 → 내용.
+
+    Returns:
+        문제 설명 (영어).
+    """
+    problems: set[str] = set()
+    roots: dict[str, etree._Element] = {}
+    for name, data in contents.items():
+        if name.endswith((".xml", ".rels")):
+            try:
+                roots[name] = parse_xml(data)
+            except EditError:
+                problems.add(f"{name} is not well-formed XML")
+                continue
+            if _MARKER.search(data):
+                problems.add(f"{name} still has a temporary editing attribute (okdoit-…)")
+    for name, root in roots.items():
+        if not name.endswith(".rels"):
+            continue
+        folder, _, file = name.rpartition("_rels/")
+        source = folder + file.removesuffix(".rels")
+        for rel in root.iter(f"{{{PKG_REL}}}Relationship"):
+            if rel.get("TargetMode") == "External":
+                continue
+            target = resolve(source, rel.get("Target", ""))
+            if target not in contents:
+                problems.add(f"{name} {rel.get('Id', '')} points to a missing part {target}")
+    types = roots.get("[Content_Types].xml")
+    if types is None:
+        problems.add("[Content_Types].xml is missing")
+        return problems
+    defaults = {
+        (d.get("Extension") or "").lower() for d in types.iter(f"{{{CONTENT_TYPES}}}Default")
+    }
+    overrides = {
+        (o.get("PartName") or "").lstrip("/") for o in types.iter(f"{{{CONTENT_TYPES}}}Override")
+    }
+    for name in contents:
+        if name == "[Content_Types].xml" or name.endswith("/"):
+            continue
+        if name in overrides:
+            continue
+        extension = name.rpartition(".")[2].lower() if "." in name.rpartition("/")[2] else ""
+        if extension == "xml" and not name.startswith("customXml/"):
+            # XML 부분은 종류(슬라이드, 노트…)마다 내용 형식이 달라서 이름으로 등록해야 한다.
+            # 확장자 기본값(보통 application/xml)으로는 PowerPoint·Word 가 무엇인지 모른다.
+            problems.add(f"{name} has no content type in [Content_Types].xml")
+        elif extension not in defaults:
+            problems.add(f"{name} has no content type in [Content_Types].xml")
+    for name in overrides:
+        if name not in contents:
+            problems.add(f"[Content_Types].xml lists a missing part {name}")
+    return problems
