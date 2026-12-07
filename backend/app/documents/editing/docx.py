@@ -22,13 +22,12 @@ from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from difflib import SequenceMatcher
 from typing import Any, Literal
 
 from lxml import etree
 
+from app.documents.editing import diff, ooxml
 from app.documents.editing import docx_objects as obj
-from app.documents.editing import ooxml
 from app.documents.editing.docx_objects import ImageData
 from app.documents.editing.text import (
     EDIT_OPS,
@@ -119,11 +118,8 @@ _NOTE_KINDS = {label: kind for kind, label in _NOTE_LABELS.items()}
 _SPLIT = "okdoit-split"
 """문단을 나눌 자리에 잠깐 넣는 ``w:br`` 의 표시 속성. 바꾸기를 마친 뒤 그 자리에서 문단을 나눈다."""
 
-WHOLE_REPLACE_RATIO = 0.5
-"""원래 글자와 새 글자의 비슷한 정도(``SequenceMatcher.ratio``)가 이보다 낮으면 범위를 통째로 바꾼다.
-
-거의 다 바뀐 문장을 글자 단위로 맞추면 우연히 같은 글자만 남아 run 조각이 이상하게 남기 때문이다.
-"""
+WHOLE_REPLACE_RATIO = diff.WHOLE_REPLACE_RATIO
+"""원래 글자와 새 글자가 이보다 덜 비슷하면 범위를 통째로 바꾼다 (``diff.WHOLE_REPLACE_RATIO``)."""
 
 
 def _w(name: str) -> str:
@@ -5712,14 +5708,7 @@ def _main_prop(props: etree._Element, tag: str) -> tuple[tuple[str, str], ...] |
     return tuple(sorted(element.attrib.items())) if element is not None else None
 
 
-def _find_all(text: str, value: str) -> list[int]:
-    """``value`` 가 나오는 모든 위치 (겹치는 것 포함)."""
-    found = []
-    start = text.find(value)
-    while start >= 0:
-        found.append(start)
-        start = text.find(value, start + 1)
-    return found
+_find_all = diff.find_all
 
 
 _ID = re.compile(rb'w:id="(\d+)"')
@@ -5727,28 +5716,9 @@ _UNTRACKABLE_OPS = {"insert_column", "delete_column"}
 """추적 모드에서 추적으로 남길 수 없는 수정 종류 (Word 도 열 넣기·지우기를 행 기록처럼 남기지 못한다)."""
 
 
-def _diff_ops(old: str, new: str, span: list[_Glyph]) -> list[tuple[str, int, int, int, int]]:
-    """``old`` → ``new`` 로 바꿀 때 고칠 부분 (``SequenceMatcher`` opcodes, 같은 부분 제외).
-
-    많이 다르면 통째로 바꾼다 (글자 조각마다 서식이 흩어지지 않게). 다만 서식이 다른 조각(굵은 말, 링크
-    글자 등)이 새 글자에 그대로 한 번 나오면 그 조각은 "같음" 으로 남겨 서식을 지킨다. 고칠 수 없는
-    글자가 있으면 그 글자를 지키도록 글자 단위로 비교한다.
-    """
-    matcher = SequenceMatcher(None, old, new, autojunk=False)
-    if matcher.ratio() < WHOLE_REPLACE_RATIO and not any(g.wall for g in span):
-        anchors, _ = _format_anchors(old, new, span)
-        ops: list[tuple[str, int, int, int, int]] = []
-        i = j = 0
-        for a, b, c, d in [*anchors, (len(old), len(old), len(new), len(new))]:
-            if a > i or c > j:
-                ops.append(("replace", i, a, j, c))
-            i, j = b, d
-        return ops
-    return [op for op in matcher.get_opcodes() if op[0] != "equal"]
-
-
-_ANCHOR_MIN = 2
-"""고쳐 쓰기에서 서식을 지킬 조각의 최소 글자 수 (공백 제외). 짧으면 우연히 같은 글자일 수 있다."""
+def _diff_ops(old: str, new: str, span: list[_Glyph]) -> list[diff.Op]:
+    """``old`` → ``new`` 로 바꿀 때 고칠 부분 (``diff.diff_ops``, 서식 열쇠는 run 서식과 링크)."""
+    return diff.diff_ops(old, new, [_format_key(g) for g in span], [g.wall for g in span])
 
 
 def _format_key(glyph: _Glyph) -> tuple[bytes, int]:
@@ -5760,50 +5730,9 @@ def _format_key(glyph: _Glyph) -> tuple[bytes, int]:
     return etree.tostring(copied, method="c14n"), id(glyph.scope)
 
 
-def _format_anchors(
-    old: str, new: str, span: list[_Glyph]
-) -> tuple[list[tuple[int, int, int, int]], int]:
-    """통째로 바꿀 때 서식을 지킬 조각 ``(old 시작, 끝, new 시작, 끝)`` 과, 지키지 못한 조각 수.
-
-    첫 글자와 서식이 다른 조각만 본다 (통째로 바꾸면 새 글자는 첫 글자의 서식을 따르므로). 조각 글자(앞뒤
-    공백 제외)가 새 글자에 정확히 한 번 나오고 순서가 앞 조각 뒤면 지킨다.
-    """
-    if not span:
-        return [], 0
-    pieces: list[tuple[tuple[bytes, int], int, int]] = []  # (서식, 시작, 끝)
-    for position, glyph in enumerate(span):
-        key = _format_key(glyph)
-        if pieces and pieces[-1][0] == key:
-            pieces[-1] = (key, pieces[-1][1], position + 1)
-        else:
-            pieces.append((key, position, position + 1))
-    base = pieces[0][0]
-    anchors: list[tuple[int, int, int, int]] = []
-    lost = 0
-    after = 0
-    for key, start, end in pieces:
-        if key == base:
-            continue
-        text = old[start:end]
-        core = text.strip()
-        if len(core.replace(" ", "")) < _ANCHOR_MIN:
-            continue
-        begin = start + text.index(core)
-        found = new.find(core)
-        if found < 0 or new.find(core, found + 1) >= 0 or found < after:
-            lost += 1
-            continue
-        anchors.append((begin, begin + len(core), found, found + len(core)))
-        after = found + len(core)
-    return anchors, lost
-
-
 def lost_formatting(old: str, new: str, span: list[_Glyph]) -> int:
     """통째로 바꾸는 고쳐 쓰기에서 서식을 지키지 못한 조각 수 (결과에 알리려고). 아니면 0."""
-    matcher = SequenceMatcher(None, old, new, autojunk=False)
-    if matcher.ratio() >= WHOLE_REPLACE_RATIO or any(g.wall for g in span):
-        return 0
-    return _format_anchors(old, new, span)[1]
+    return diff.lost_formatting(old, new, [_format_key(g) for g in span], [g.wall for g in span])
 
 
 def _check_change(index: int, number: int, removed: list[_Glyph], text: str) -> None:
