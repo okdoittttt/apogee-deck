@@ -13,6 +13,7 @@ from app.api.routers import documents as documents_router
 from app.documents.editing import versions
 from app.documents.editing.compare import Block, Part, Unit, compare, word_parts
 from app.documents.editing.docx import DocxDocument
+from app.documents.editing.pptx import PptxDocument
 from app.documents.editing.text import Edit
 
 FIXTURE = (Path(__file__).parent / "fixtures" / "sales-report.docx").read_bytes()
@@ -252,6 +253,7 @@ async def test_api_versions_changes_and_restore(api):
 
     changes = await documents_router.document_changes(v2.id, session, user)
     assert changes.previous.id == v1.id and changes.unit == "paragraph" and changes.changed == 1
+    assert changes.slides is None and changes.removed_slides == []
 
     restored = await documents_router.restore_document(v1.id, session, user)
     assert restored.revision == 4 and restored.source_document_id == v3.id
@@ -266,3 +268,101 @@ async def test_api_changes_reports_deleted_file(api):
     with pytest.raises(HTTPException) as info:
         await documents_router.document_changes(v2.id, session, SimpleNamespace(id=USER))
     assert info.value.status_code == 410
+
+
+# --- PPTX 슬라이드 비교 --------------------------------------------------------------------------
+
+DECK = (Path(__file__).parent / "fixtures" / "deck-ko.pptx").read_bytes()
+
+
+def deck_edited(data: bytes, *edits: Edit) -> bytes:
+    document = PptxDocument.from_bytes(data)
+    document.apply_edits(list(edits))
+    return document.to_bytes()
+
+
+def statuses(new: bytes, old: bytes | None = DECK) -> list[tuple[int, int, str | None]]:
+    slides, _ = versions.compare_slides(new, old)
+    return [(s.number, s.id, s.status) for s in slides]
+
+
+def test_compare_slides_without_previous_lists_slides():
+    slides, removed = versions.compare_slides(DECK)
+    assert [(s.number, s.id, s.status) for s in slides][:2] == [(1, 256, None), (2, 257, None)]
+    assert slides[0].title == "우리 동네 공공 자전거 이용 현황"
+    assert [s.number for s in slides if s.hidden] == [9] and removed == []
+
+
+def test_compare_slides_same_file_is_all_same():
+    assert {status for _, _, status in statuses(DECK)} == {"same"}
+
+
+def test_compare_slides_added_removed_and_shifted_numbers_stay_same():
+    new = deck_edited(
+        DECK,
+        Edit(op="delete_slide", slide=2),
+        Edit(op="duplicate_slide", slide=5),
+        Edit(op="replace", old_text="평일과 주말", new_text="주중과 주말"),
+    )
+    result = statuses(new)
+    assert result[:6] == [
+        (1, 256, "same"),
+        (2, 260, "changed"),  # 글자를 고친 슬라이드 (2번이 지워져 번호가 당겨졌다)
+        (3, 259, "same"),  # 번호만 밀렸다
+        (4, 261, "same"),
+        (5, 266, "added"),
+        (6, 263, "same"),
+    ]
+    _, removed = versions.compare_slides(new, DECK)
+    assert [(r.number, r.id, r.title) for r in removed] == [(2, 257, "올해 이용 요약")]
+
+
+def test_compare_slides_moved_hidden_and_shape_deleted():
+    new = deck_edited(
+        DECK,
+        Edit(op="move_slide", slide=10, target="1", position="after"),
+        Edit(op="hide_slide", slide=3),
+        Edit(op="delete_shape", slide=5, target="대여소 지도"),
+    )
+    result = statuses(new)
+    assert result[1] == (2, 262, "moved")
+    assert (4, 260, "changed") in result and (6, 261, "changed") in result
+    assert [s for s in result if s[2] == "moved"] == [(2, 262, "moved")]
+
+
+async def test_compare_with_previous_pptx_has_slides():
+    v1 = version(1, kind="pptx", data=DECK)
+    v2_data = deck_edited(DECK, Edit(op="delete_slide", slide=10))
+    v2 = version(2, v1, kind="pptx", data=v2_data)
+    storage = FakeStorage({v1.storage_key: DECK, v2.storage_key: v2_data})
+    session = ChainSession([v1, v2])
+    result = await versions.compare_with_previous(session, storage, v2)
+    assert len(result.slides) == 9 and [r.id for r in result.removed_slides] == [262]
+    first = await versions.compare_with_previous(session, storage, v1)
+    assert first.previous is None and len(first.slides) == 10
+    assert first.slides[0].status is None
+
+
+async def test_api_changes_includes_pptx_slides(monkeypatch):
+    v1 = version(1, kind="pptx", data=DECK)
+    v2_data = deck_edited(DECK, Edit(op="delete_slide", slide=10), Edit(op="hide_slide", slide=1))
+    v2 = version(2, v1, kind="pptx", data=v2_data)
+    session = ChainSession([v1, v2])
+
+    async def load(_session, document_id, _user):
+        return next(d for d in session.docs if d.id == document_id), None
+
+    monkeypatch.setattr(documents_router, "_load", load)
+    storage = FakeStorage({v1.storage_key: DECK, v2.storage_key: v2_data})
+    monkeypatch.setattr(documents_router, "get_storage", lambda: storage)
+    changes = await documents_router.document_changes(v2.id, session, SimpleNamespace(id=USER))
+    assert changes.slides[0].model_dump() == {
+        "number": 1,
+        "id": 256,
+        "hidden": True,
+        "title": "우리 동네 공공 자전거 이용 현황",
+        "status": "changed",
+    }
+    assert [r.model_dump() for r in changes.removed_slides] == [
+        {"number": 10, "id": 262, "title": "다음 단계"}
+    ]

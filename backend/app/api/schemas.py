@@ -402,6 +402,32 @@ class ChangeBlockOut(BaseModel):
     skipped: int = 0
 
 
+class SlideOut(BaseModel):
+    """PPTX 새 버전의 슬라이드 하나 (``versions.SlideInfo``).
+
+    Attributes:
+        number: 화면 순서 번호.
+        id: 슬라이드 ID.
+        hidden: 숨긴 슬라이드인지.
+        title: 제목.
+        status: ``same`` | ``added`` | ``changed`` | ``moved``. 직전 버전이 없으면 ``None``.
+    """
+
+    number: int
+    id: int
+    hidden: bool
+    title: str
+    status: Literal["same", "added", "changed", "moved"] | None = None
+
+
+class RemovedSlideOut(BaseModel):
+    """직전 버전에서 지운 슬라이드 (번호는 직전 버전 기준)."""
+
+    number: int
+    id: int
+    title: str
+
+
 class DocumentChangesOut(BaseModel):
     """직전 버전과 비교한 결과.
 
@@ -410,12 +436,16 @@ class DocumentChangesOut(BaseModel):
         unit: 비교 단위 (``paragraph`` | ``line``).
         changed: 바뀐 블록 수 (고침·넣음·지움).
         blocks: 블록 목록.
+        slides: PPTX 면 새 버전의 슬라이드 목록 (다른 형식이면 ``None``).
+        removed_slides: PPTX 에서 지운 슬라이드.
     """
 
     previous: DocumentVersionOut | None = None
     unit: Literal["paragraph", "line"]
     changed: int
     blocks: list[ChangeBlockOut]
+    slides: list[SlideOut] | None = None
+    removed_slides: list[RemovedSlideOut] = Field(default_factory=list)
 
 
 ProjectName = Annotated[str, Field(min_length=1, max_length=100, pattern=r"\S")]

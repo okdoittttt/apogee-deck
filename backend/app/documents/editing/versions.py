@@ -6,8 +6,10 @@
 """
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from difflib import SequenceMatcher
+from typing import Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -97,6 +99,44 @@ async def version_chain(session: AsyncSession, doc: Document) -> list[Document]:
     return chain
 
 
+SlideStatus = Literal["same", "added", "changed", "moved"]
+
+
+@dataclass(frozen=True)
+class SlideInfo:
+    """PPTX 새 버전의 슬라이드 하나와 직전 버전에서 달라진 점 (미리보기 머리에 쓴다).
+
+    Attributes:
+        number: 화면 순서 번호 (1부터).
+        id: 슬라이드 ID. 옮겨도 바뀌지 않고, 추가·복제하면 새 ID 다.
+        hidden: 숨긴 슬라이드인지.
+        title: 슬라이드 제목 (없으면 빈 글자).
+        status: 직전 버전과 비교: ``added`` (없던 ID) · ``changed`` (슬라이드·노트·숨김이 다름) ·
+            ``moved`` (다른 슬라이드들과의 순서만 다름) · ``same``. 직전 버전이 없으면 ``None``.
+    """
+
+    number: int
+    id: int
+    hidden: bool
+    title: str
+    status: SlideStatus | None = None
+
+
+@dataclass(frozen=True)
+class RemovedSlide:
+    """직전 버전에 있었고 새 버전에서 지운 슬라이드.
+
+    Attributes:
+        number: 직전 버전에서의 화면 순서 번호.
+        id: 슬라이드 ID.
+        title: 슬라이드 제목.
+    """
+
+    number: int
+    id: int
+    title: str
+
+
 @dataclass(frozen=True)
 class Comparison:
     """직전 버전과 비교한 결과.
@@ -105,11 +145,72 @@ class Comparison:
         previous: 직전 버전 (없으면 ``None``).
         blocks: 비교 블록 (직전 버전이 없으면 빈 목록).
         unit: 비교 단위 (``paragraph`` | ``line``).
+        slides: PPTX 면 새 버전의 슬라이드 목록 (다른 형식이면 ``None``).
+        removed_slides: PPTX 에서 지운 슬라이드.
     """
 
     previous: Document | None
     blocks: list[Block]
     unit: str
+    slides: list[SlideInfo] | None = None
+    removed_slides: list[RemovedSlide] = field(default_factory=list)
+
+
+def compare_slides(
+    new: bytes, old: bytes | None = None
+) -> tuple[list[SlideInfo], list[RemovedSlide]]:
+    """PPTX 두 버전의 슬라이드를 슬라이드 ID 로 맞춰 비교한다.
+
+    앞 슬라이드를 넣거나 지워 번호만 밀린 슬라이드는 ``same`` 이다. 남은 슬라이드끼리의 순서가 바뀐 것만
+    ``moved`` 로 본다 (두 버전에 다 있는 ID 순서의 가장 긴 공통 부분에 들지 못한 슬라이드).
+
+    Args:
+        new: 새 버전 파일.
+        old: 직전 버전 파일. ``None`` 이면 비교하지 않고 목록만 (``status`` 없음).
+
+    Returns:
+        ``(새 버전의 슬라이드들, 지운 슬라이드들)``.
+
+    Raises:
+        EditError: 파일을 열 수 없을 때.
+    """
+    document = PptxDocument.from_bytes(new)
+    if old is None:
+        return [
+            SlideInfo(s.number, s.id, s.hidden, document.slide_title(s)) for s in document.slides
+        ], []
+    before = PptxDocument.from_bytes(old)
+    old_slides = {s.id: s for s in before.slides}
+    common_old = [s.id for s in before.slides if s.id in {x.id for x in document.slides}]
+    common_new = [s.id for s in document.slides if s.id in old_slides]
+    matcher = SequenceMatcher(None, common_old, common_new, autojunk=False)
+    in_order = {
+        common_new[block.b + i]
+        for block in matcher.get_matching_blocks()
+        for i in range(block.size)
+    }
+    slides = []
+    for slide in document.slides:
+        previous = old_slides.get(slide.id)
+        status: SlideStatus
+        if previous is None:
+            status = "added"
+        elif document.slide_fingerprint(slide) != before.slide_fingerprint(previous):
+            status = "changed"
+        elif slide.id not in in_order:
+            status = "moved"
+        else:
+            status = "same"
+        slides.append(
+            SlideInfo(slide.number, slide.id, slide.hidden, document.slide_title(slide), status)
+        )
+    kept = {s.id for s in document.slides}
+    removed = [
+        RemovedSlide(s.number, s.id, before.slide_title(s))
+        for s in before.slides
+        if s.id not in kept
+    ]
+    return slides, removed
 
 
 def units_of(kind: str, data: bytes) -> tuple[list[Unit], str]:
@@ -175,11 +276,21 @@ async def compare_with_previous(
             )
         )
     unit = "paragraph" if doc.kind in (DocumentKind.DOCX, DocumentKind.PPTX) else "line"
+    pptx = doc.kind == DocumentKind.PPTX
     if previous is None:
+        if pptx:  # 비교할 버전이 없어도 미리보기가 슬라이드 번호·숨김을 보여 준다
+            slides, _ = compare_slides(await storage.get(doc.storage_key))
+            return Comparison(None, [], unit, slides)
         return Comparison(None, [], unit)
-    new_units, unit = units_of(doc.kind, await storage.get(doc.storage_key))
-    old_units, _ = units_of(previous.kind, await storage.get(previous.storage_key))
-    return Comparison(previous, compare(old_units, new_units), unit)
+    new_data = await storage.get(doc.storage_key)
+    old_data = await storage.get(previous.storage_key)
+    new_units, unit = units_of(doc.kind, new_data)
+    old_units, _ = units_of(previous.kind, old_data)
+    blocks = compare(old_units, new_units)
+    if pptx and previous.kind == DocumentKind.PPTX:
+        slides, removed = compare_slides(new_data, old_data)
+        return Comparison(previous, blocks, unit, slides, removed)
+    return Comparison(previous, blocks, unit)
 
 
 async def restore_version(session: AsyncSession, storage: ObjectStorage, doc: Document) -> Document:

@@ -311,6 +311,20 @@ class PptxDocument:
                     result.append((self._layout_name(layout), layout))
         return result
 
+    def slide_title(self, slide: Slide) -> str:
+        """슬라이드 제목: 제목 자리표시자의 글자, 없으면 첫 글자 문단 (60자까지). 글자가 없으면 빈 글자."""
+        rows = [p for p in self.paragraphs if p.part == slide.part and p.text.strip()]
+        titles = [p for p in rows if p.location == "제목"] or rows
+        return _snip(titles[0].text) if titles else ""
+
+    def slide_fingerprint(self, slide: Slide) -> bytes:
+        """두 버전의 같은 슬라이드(같은 ID)가 달라졌는지 비교할 값: 슬라이드와 노트의 정규화한 XML.
+
+        글자뿐 아니라 도형·숨김(``show``)·노트가 바뀌어도 달라진다. 관계 파일은 넣지 않는다.
+        """
+        parts = [slide.part] + ([slide.notes] if slide.notes else [])
+        return b"\0".join(etree.tostring(self._root(part), method="c14n") for part in parts)
+
     def _layout_name(self, layout: str) -> str:
         c_sld = self._root(layout).find(_p("cSld"))
         return (c_sld.get("name", "") if c_sld is not None else "").strip()
@@ -1205,9 +1219,7 @@ class PptxDocument:
     def _describe(self, slide: Slide) -> str:
         """결과에 보여줄 슬라이드 (예: ``"slide 3 (id 260, '대여소 위치')"``)."""
         number = self._start_number(slide)
-        rows = [p for p in self.paragraphs if p.part == slide.part and p.text.strip()]
-        titles = [p for p in rows if p.location == "제목"] or rows
-        title = f", {_snip(titles[0].text)!r}" if titles else ""
+        title = f", {name!r}" if (name := self.slide_title(slide)) else ""
         return f"{f'slide {number}' if number else 'a new slide'} (id {slide.id}{title})"
 
     def _slide_list(self) -> etree._Element:

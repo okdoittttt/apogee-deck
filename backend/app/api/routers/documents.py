@@ -14,6 +14,8 @@ from app.api.schemas import (
     DocumentChangesOut,
     DocumentOut,
     DocumentVersionOut,
+    RemovedSlideOut,
+    SlideOut,
     document_out,
     version_out,
 )
@@ -242,6 +244,12 @@ async def document_changes(
         unit=result.unit,
         changed=sum(b.kind in ("changed", "added", "removed") for b in result.blocks),
         blocks=blocks,
+        slides=[SlideOut.model_validate(s, from_attributes=True) for s in result.slides]
+        if result.slides is not None
+        else None,
+        removed_slides=[
+            RemovedSlideOut.model_validate(s, from_attributes=True) for s in result.removed_slides
+        ],
     )
 
 
