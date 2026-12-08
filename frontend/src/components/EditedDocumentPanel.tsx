@@ -6,6 +6,8 @@ import remarkGfm from "remark-gfm";
 import {
   type DocumentChanges,
   type DocumentVersion,
+  type RemovedSlide,
+  type SlideInfo,
   documentFileUrl,
   getDocumentChanges,
   getDocumentFile,
@@ -144,6 +146,180 @@ function DocxPreview({ blob }: { blob: Blob }) {
   );
 }
 
+/** 슬라이드를 그릴 캔버스 너비(px). 패널에서는 CSS 로 줄여 보여 준다 (고해상도 화면에서도 선명하게). */
+const SLIDE_PIXELS = 1280;
+
+const SLIDE_STATUS: Record<string, { label: string; className: string }> = {
+  added: { label: "새로", className: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" },
+  changed: { label: "고침", className: "bg-amber-500/15 text-amber-700 dark:text-amber-300" },
+  moved: { label: "옮김", className: "bg-sky-500/15 text-sky-700 dark:text-sky-300" },
+};
+
+type PptxViewer = import("pptxviewjs").PPTXViewer;
+
+interface LoadedDeck {
+  blob: Blob;
+  viewer: PptxViewer;
+  count: number;
+  /** 슬라이드 높이 / 너비 (16:9 면 0.5625). */
+  ratio: number;
+}
+
+/** 슬라이드 하나. 화면 근처에 오면 그린다 (긴 덱도 처음에 몇 장만 그린다). */
+function SlideCanvas({
+  index,
+  ratio,
+  info,
+  draw,
+}: {
+  index: number;
+  ratio: number;
+  info: SlideInfo | null;
+  draw: (index: number, canvas: HTMLCanvasElement) => Promise<unknown>;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    let started = false;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (started || !entries.some((e) => e.isIntersecting)) return;
+        started = true;
+        observer.disconnect();
+        draw(index, canvas).catch(() => setFailed(true));
+      },
+      { rootMargin: "600px 0px" },
+    );
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, [index, draw]);
+
+  const status = info?.status ? SLIDE_STATUS[info.status] : undefined;
+  return (
+    <figure>
+      <figcaption className="mb-1 flex items-center gap-1.5 text-[11px] text-muted">
+        <span className="font-medium text-fg">슬라이드 {index + 1}</span>
+        {info?.hidden && <span className="rounded-md bg-hover px-1.5 py-0.5 text-[10.5px]">숨김</span>}
+        {status && <span className={`rounded-md px-1.5 py-0.5 text-[10.5px] ${status.className}`}>{status.label}</span>}
+      </figcaption>
+      <div className={`relative overflow-hidden rounded-md border border-line ${info?.hidden ? "opacity-60" : ""}`}>
+        <canvas
+          ref={canvasRef}
+          width={SLIDE_PIXELS}
+          height={Math.round(SLIDE_PIXELS * ratio)}
+          className="block h-auto w-full bg-white"
+        />
+        {failed && (
+          <p className="absolute inset-0 flex items-center justify-center bg-app/90 p-4 text-center text-[12px] text-muted">
+            이 슬라이드는 미리보기로 그리지 못했습니다. 내려받아 확인하세요.
+          </p>
+        )}
+      </div>
+    </figure>
+  );
+}
+
+/** PowerPoint 파일을 슬라이드마다 그린다 (pptxviewjs). 실제 PowerPoint 와 조금 다를 수 있다. */
+function PptxPreview({ blob, slides }: { blob: Blob; slides: SlideInfo[] | null }) {
+  const [deck, setDeck] = useState<LoadedDeck | null>(null);
+  const [error, setError] = useState<{ blob: Blob; message: string } | null>(null);
+  const [onlyChanged, setOnlyChanged] = useState(false);
+  // 뷰어 하나가 한 번에 한 슬라이드만 그린다: 그리기를 줄 세운다.
+  const queue = useRef<Promise<unknown>>(Promise.resolve());
+
+  useEffect(() => {
+    let cancelled = false;
+    let loaded: PptxViewer | null = null;
+    (async () => {
+      const { PPTXViewer } = await import("pptxviewjs");
+      const viewer = new PPTXViewer({
+        enableThumbnails: false,
+        autoRenderFirstSlide: false,
+        autoChartRerenderDelayMs: 0, // 늦은 다시 그리기가 다른 슬라이드 그리기와 겹치지 않게
+      });
+      loaded = viewer;
+      await viewer.loadFile(await blob.arrayBuffer());
+      const size = (viewer as unknown as { presentation?: { slideSize?: { cx: number; cy: number } } })
+        .presentation?.slideSize;
+      const ratio = size && size.cx > 0 && size.cy > 0 ? size.cy / size.cx : 9 / 16;
+      if (!cancelled) setDeck({ blob, viewer, count: viewer.getSlideCount(), ratio });
+    })().catch((e: unknown) => {
+      if (!cancelled) setError({ blob, message: messageOf(e) });
+    });
+    return () => {
+      cancelled = true;
+      loaded?.destroy();
+    };
+  }, [blob]);
+
+  const viewer = deck?.blob === blob ? deck.viewer : null;
+  const draw = useCallback(
+    (index: number, canvas: HTMLCanvasElement) => {
+      if (!viewer) return Promise.reject(new Error("not loaded"));
+      const run = queue.current.then(() => viewer.renderSlide(index, canvas));
+      queue.current = run.catch(() => undefined);
+      return run;
+    },
+    [viewer],
+  );
+
+  if (error && error.blob === blob) {
+    return (
+      <p className="mt-6 text-sm text-red-600 dark:text-red-300">
+        미리보기를 그리지 못했습니다: {error.message}. 내려받아 PowerPoint 로 열어 보세요.
+      </p>
+    );
+  }
+  if (!deck || deck.blob !== blob) return <Loading />;
+  // 슬라이드 정보(번호·숨김·바뀜)는 백엔드가 읽은 것. 수가 다르면 쓰지 않는다.
+  const infos = slides && slides.length === deck.count ? slides : null;
+  const changed = infos?.filter((s) => s.status && s.status !== "same").length ?? 0;
+  const indexes = Array.from({ length: deck.count }, (_, i) => i).filter(
+    (i) => !onlyChanged || (infos?.[i]?.status && infos[i].status !== "same"),
+  );
+  return (
+    <div>
+      <div className="mb-3 flex items-center gap-3">
+        <p className="min-w-0 flex-1 text-[11px] text-subtle">
+          슬라이드 {deck.count}장 · 미리보기는 실제 PowerPoint 화면과 다를 수 있습니다 (글꼴·줄바꿈).
+        </p>
+        {changed > 0 && (
+          <label className="flex shrink-0 items-center gap-1.5 text-[11.5px] text-muted">
+            <input type="checkbox" checked={onlyChanged} onChange={(e) => setOnlyChanged(e.target.checked)} />
+            바뀐 슬라이드만 ({changed})
+          </label>
+        )}
+      </div>
+      <div className="space-y-4">
+        {indexes.map((i) => (
+          <SlideCanvas key={`${i}-${onlyChanged}`} index={i} ratio={deck.ratio} info={infos?.[i] ?? null} draw={draw} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** PPTX 수정본: 파일과 슬라이드 정보(변경이력 API)를 함께 읽는다. 슬라이드 정보가 없어도 그림은 그린다. */
+function PptxFile({ documentId, blob }: { documentId: string; blob: Blob }) {
+  const [slides, setSlides] = useState<{ id: string; list: SlideInfo[] | null } | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    getDocumentChanges(documentId, controller.signal)
+      .then((data) => setSlides({ id: documentId, list: data.slides }))
+      .catch(() => {
+        if (!controller.signal.aborted) setSlides({ id: documentId, list: null });
+      });
+    return () => controller.abort();
+  }, [documentId]);
+
+  if (!slides || slides.id !== documentId) return <Loading />;
+  return <PptxPreview blob={blob} slides={slides.list} />;
+}
+
 function TextPreview({ text, kind }: { text: string; kind: string }) {
   if (kind === "md") {
     return (
@@ -185,19 +361,6 @@ function TextPreview({ text, kind }: { text: string; kind: string }) {
 }
 
 function Preview({ documentId, kind }: { documentId: string; kind: string }) {
-  // PowerPoint 는 아직 그릴 수 없다 (works/pptx/10-plan.md 4단계). 파일을 글자로 읽으면 깨져 보인다.
-  if (kind === "pptx") {
-    return (
-      <p className="mt-6 text-sm text-muted">
-        PowerPoint 미리보기는 아직 지원하지 않습니다. 위의 다운로드로 내려받아 PowerPoint 나 Keynote 로 열어 보세요.
-        바뀐 글자는 변경이력 탭에서 볼 수 있습니다.
-      </p>
-    );
-  }
-  return <FilePreview documentId={documentId} kind={kind} />;
-}
-
-function FilePreview({ documentId, kind }: { documentId: string; kind: string }) {
   const [file, setFile] = useState<{ id: string; blob: Blob; text: string | null } | null>(null);
   const [error, setError] = useState<{ id: string; message: string } | null>(null);
 
@@ -205,7 +368,8 @@ function FilePreview({ documentId, kind }: { documentId: string; kind: string })
     const controller = new AbortController();
     getDocumentFile(documentId, controller.signal)
       .then(async (blob) => {
-        const text = kind === "docx" ? null : (await blob.text()).replace(/^﻿/, "");
+        const binary = kind === "docx" || kind === "pptx";
+        const text = binary ? null : (await blob.text()).replace(/^﻿/, "");
         setFile({ id: documentId, blob, text });
       })
       .catch((e: unknown) => {
@@ -216,6 +380,7 @@ function FilePreview({ documentId, kind }: { documentId: string; kind: string })
 
   if (error && error.id === documentId) return <p className="mt-6 text-sm text-red-600 dark:text-red-300">{error.message}</p>;
   if (!file || file.id !== documentId) return <Loading />;
+  if (kind === "pptx") return <PptxFile documentId={documentId} blob={file.blob} />;
   if (kind === "docx") {
     return (
       <>
@@ -237,6 +402,39 @@ const BLOCK_STYLE: Record<string, string> = {
 };
 
 const BLOCK_LABEL: Record<string, string> = { changed: "고침", added: "넣음", removed: "지움" };
+
+/** PPTX 변경이력 위의 슬라이드 요약: 새로·고침·옮김·지움 개수와 그 슬라이드들. */
+function SlideSummary({ slides, removed }: { slides: SlideInfo[]; removed: RemovedSlide[] }) {
+  const groups = (["added", "changed", "moved"] as const)
+    .map((status) => ({ status, items: slides.filter((s) => s.status === status) }))
+    .filter((g) => g.items.length > 0);
+  if (!groups.length && !removed.length) {
+    return <p className="mt-2 text-[12px] text-muted">슬라이드 구성과 내용은 그대로입니다.</p>;
+  }
+  const name = (s: { number: number; title: string }) => `${s.number}번${s.title ? ` ${s.title}` : ""}`;
+  return (
+    <ul className="mt-2 space-y-1 rounded-lg border border-line px-3 py-2 text-[12px] text-fg">
+      {groups.map(({ status, items }) => (
+        <li key={status} className="flex gap-2">
+          <span className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] ${SLIDE_STATUS[status].className}`}>
+            {SLIDE_STATUS[status].label} {items.length}
+          </span>
+          <span className="min-w-0 text-muted">{items.map(name).join(" · ")}</span>
+        </li>
+      ))}
+      {removed.length > 0 && (
+        <li className="flex gap-2">
+          <span className="shrink-0 rounded-md bg-red-500/15 px-1.5 py-0.5 text-[10.5px] text-red-700 dark:text-red-300">
+            지움 {removed.length}
+          </span>
+          <span className="min-w-0 text-muted">
+            {removed.map((s) => `직전 ${name(s)}`).join(" · ")}
+          </span>
+        </li>
+      )}
+    </ul>
+  );
+}
 
 function Changes({ documentId }: { documentId: string }) {
   const [result, setResult] = useState<{ id: string; data: DocumentChanges } | null>(null);
@@ -268,6 +466,7 @@ function Changes({ documentId }: { documentId: string }) {
       <p className="mt-1 text-[11px] text-subtle">
         글자만 비교합니다. 굵게·색 같은 서식만 바꾼 곳은 여기에 보이지 않으니 미리보기에서 확인하세요.
       </p>
+      {data.slides && <SlideSummary slides={data.slides} removed={data.removed_slides} />}
       <div className="mt-3 space-y-1">
         {data.blocks.map((block, i) =>
           block.kind === "skipped" ? (

@@ -464,11 +464,29 @@ export interface ChangeBlock {
   skipped: number;
 }
 
+/** PPTX 새 버전의 슬라이드 하나. ``status`` 는 직전 버전과 비교한 것 (직전 버전이 없으면 null). */
+export interface SlideInfo {
+  number: number;
+  id: number;
+  hidden: boolean;
+  title: string;
+  status: "same" | "added" | "changed" | "moved" | null;
+}
+
+/** 직전 버전에서 지운 슬라이드 (번호는 직전 버전 기준). */
+export interface RemovedSlide {
+  number: number;
+  id: number;
+  title: string;
+}
+
 export interface DocumentChanges {
   previous: DocumentVersion | null;
   unit: "paragraph" | "line";
   changed: number;
   blocks: ChangeBlock[];
+  slides: SlideInfo[] | null; // PPTX 만
+  removed_slides: RemovedSlide[];
 }
 
 /** 문서가 든 버전 사슬을 오래된 순서로 읽는다. */
