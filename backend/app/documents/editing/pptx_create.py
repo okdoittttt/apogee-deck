@@ -6,10 +6,11 @@
   정한다 (§2.1).
 - 템플릿은 기본 템플릿(``assets/deck-default.pptx``)이나 사용자 PPTX 다. 둘 다 레이아웃의 자리표시자 종류·
   개수·위치로 분석한다 (§4). 사용자 템플릿의 기존 슬라이드는 모두 지운다.
-- 칸마다 들어갈 글자 양을 어림해서 **들어가는 가장 큰 글꼴 크기**를 고른다. 가장 작은 크기로도 넘치면 파일을
-  만들지 않고 넘친 칸을 알려 준다 (설계 15 §6, 16 §4).
+- 칸마다 들어갈 글자 양을 어림해서, 템플릿 글꼴 크기로 넘치는 칸만 **들어가는 가장 큰 크기로 줄인다**.
+  가장 작은 크기로도 넘치면 파일을 만들지 않고 넘친 칸을 알려 준다 (설계 15 §6, 16 §4).
 - 표는 코드가 그린다. 행이 많으면 "(계속)" 슬라이드로 나눈다 (§7).
 - 수치·카드·단계·연표·인용·목차는 "제목만" 레이아웃 위에 코드가 테마 색 도형으로 그린다 (설계 16 §5).
+  내용을 담는 도형(상자·번호 원·화살표·연표 선)만 그리고 꾸밈(띠·밑줄·큰 따옴표)은 그리지 않는다.
   그래서 어떤 템플릿에서도 그 템플릿의 색으로 그려진다.
 
 조립은 3단계 부품(``PptxDocument`` 의 슬라이드 등록·노트 만들기·부분 정리)을 쓴다.
@@ -422,10 +423,9 @@ class _Plan:
     height: int
     choices: dict[str, _Choice]
     skipped: list[str]
-    default: bool = False  # 기본 템플릿이면 글꼴 크기를 템플릿보다 크게 시작한다 (설계 16 §4)
 
 
-def _analyse(doc: PptxDocument, *, default: bool = False) -> _Plan:
+def _analyse(doc: PptxDocument) -> _Plan:
     """템플릿 레이아웃을 읽고 슬라이드 종류마다 쓸 레이아웃을 고른다 (설계 15 §4).
 
     Raises:
@@ -494,7 +494,7 @@ def _analyse(doc: PptxDocument, *, default: bool = False) -> _Plan:
         area = _Choice(bullets.layout, "area", {"title": bullets.slots["title"]}, area=body_box)
     for kind in _AREA_KINDS:
         choices[kind] = area
-    return _Plan(width, height, choices, skipped, default)
+    return _Plan(width, height, choices, skipped)
 
 
 def _bullets_choice(plain: list[_Layout], slide_area: int) -> _Choice | None:
@@ -678,20 +678,18 @@ def _insets(shape: etree._Element, inherited: etree._Element | None) -> tuple[in
 
 # --- 글자 양 어림과 글꼴 크기 고르기 ----------------------------------------------------------------
 
-_TITLE_RANGE = (32, 24)
-"""내용 슬라이드 제목의 글꼴 크기 범위 (기본 템플릿, pt)."""
-_BODY_RANGE = (28, 18)
-"""글머리 본문의 범위. 수준 2는 4pt, 수준 3부터는 6pt 작다 (``_level_size``)."""
-_COLUMN_RANGE = (24, 16)
-"""2단 본문의 범위."""
+_TITLE_FLOOR = 24
+"""내용 슬라이드 제목이 템플릿 크기에서 줄어들 수 있는 가장 작은 크기 (pt)."""
+_BODY_FLOOR = 18
+"""글머리 본문의 가장 작은 크기. 수준 2는 4pt, 수준 3부터는 6pt 작다 (``_level_size``)."""
+_COLUMN_FLOOR = 16
+"""2단 본문의 가장 작은 크기."""
 _SMALL_FLOOR = 14
 """부제·2단 소제목이 줄어들 수 있는 가장 작은 크기."""
 _COVER_SHRINK = 12
 """표지·구역·끝맺음 제목이 템플릿 크기에서 줄어들 수 있는 양."""
 _DECK_SLACK = 4
 """같은 칸의 글꼴은 덱에서 가장 작은 슬라이드보다 이만큼까지만 크게 둔다 (들쭉날쭉하지 않게)."""
-_MAX_SPACING = 1.5
-"""글이 칸의 절반도 안 찰 때 줄 간격을 넓히는 최대 배수."""
 
 
 def _text_width(text: str, size: float) -> float:
@@ -793,22 +791,20 @@ class _Slot:
 
 @dataclass
 class _Fitted:
-    """슬라이드 하나의 칸별 글꼴 크기와 줄 간격 (``build_presentation`` 이 덱 전체로 맞춘 뒤 쓴다)."""
+    """슬라이드 하나의 칸별 글꼴 크기 (``build_presentation`` 이 덱 전체로 맞춘 뒤 쓴다)."""
 
     sizes: dict[str, int] = field(default_factory=dict)
-    spacing: dict[str, float] = field(default_factory=dict)
     groups: dict[str, str] = field(default_factory=dict)  # 칸 → 무리
 
 
-def _slots(number: int, slide: SlideContent, choice: _Choice, plan: _Plan) -> list[_Slot]:
+def _slots(number: int, slide: SlideContent, choice: _Choice) -> list[_Slot]:
     """슬라이드의 자리표시자 칸마다 글꼴 크기 후보 (설계 16 §4)."""
     where = f"slide {number} ({slide.kind})"
     slots = choice.slots
     content = slide.kind not in ("title", "section", "closing")
     title_box = slots["title"].box
     if content:
-        top = _TITLE_RANGE[0] if plan.default else title_box.size
-        title_sizes = _ladder(top, _TITLE_RANGE[1])
+        title_sizes = _ladder(title_box.size, _TITLE_FLOOR)
     else:
         title_sizes = _ladder(title_box.size, max(title_box.size - _COVER_SHRINK, 20))
     found = [
@@ -835,7 +831,6 @@ def _slots(number: int, slide: SlideContent, choice: _Choice, plan: _Plan) -> li
         )
     if slide.kind == "bullets":
         box = slots["body"].box
-        top = _BODY_RANGE[0] if plan.default else box.size
         found.append(
             _Slot(
                 "body",
@@ -843,21 +838,20 @@ def _slots(number: int, slide: SlideContent, choice: _Choice, plan: _Plan) -> li
                 box,
                 _outline(slide.body or ""),
                 True,
-                _ladder(top, _BODY_RANGE[1]),
+                _ladder(box.size, _BODY_FLOOR),
                 "body",
             )
         )
     if slide.kind == "two_column":
-        found += _column_slots(where, slide, choice, plan)
+        found += _column_slots(where, slide, choice)
     return found
 
 
-def _column_slots(where: str, slide: SlideContent, choice: _Choice, plan: _Plan) -> list[_Slot]:
+def _column_slots(where: str, slide: SlideContent, choice: _Choice) -> list[_Slot]:
     """2단의 칸들. 양쪽 본문은 같은 무리(``column``)라 한 슬라이드 안에서도 같은 크기가 된다."""
     slots = choice.slots
     if choice.mode == "merged":
         box = slots["body"].box
-        top = _COLUMN_RANGE[0] if plan.default else box.size
         return [
             _Slot(
                 "body",
@@ -865,7 +859,7 @@ def _column_slots(where: str, slide: SlideContent, choice: _Choice, plan: _Plan)
                 box,
                 _two_column_lines(slide),
                 True,
-                _ladder(top, _COLUMN_RANGE[1]),
+                _ladder(box.size, _COLUMN_FLOOR),
                 "column",
             )
         ]
@@ -890,7 +884,6 @@ def _column_slots(where: str, slide: SlideContent, choice: _Choice, plan: _Plan)
         elif heading:
             lines = [(0, heading), *lines]
         box = slots[side].box
-        top = _COLUMN_RANGE[0] if plan.default else box.size
         found.append(
             _Slot(
                 side,
@@ -898,7 +891,7 @@ def _column_slots(where: str, slide: SlideContent, choice: _Choice, plan: _Plan)
                 box,
                 lines,
                 True,
-                _ladder(top, _COLUMN_RANGE[1]),
+                _ladder(box.size, _COLUMN_FLOOR),
                 "column",
             )
         )
@@ -944,17 +937,6 @@ def _even_out(pages: Sequence[_Fitted]) -> None:
     for fitted in pages:
         for key, group in fitted.groups.items():
             fitted.sizes[key] = min(fitted.sizes[key], smallest[group] + _DECK_SLACK)
-
-
-def _spread(fitted: _Fitted, slots: list[_Slot]) -> None:
-    """본문이 칸의 절반도 안 차면 줄 간격을 넓힌다 (최대 ``_MAX_SPACING`` 배, 60% 쯤 차게)."""
-    for slot in slots:
-        if slot.key not in ("body", "left", "right") or slot.key not in fitted.sizes:
-            continue
-        need = _height(slot.lines, slot.box, bullets=slot.bullets, size=fitted.sizes[slot.key])
-        room = slot.box.height_pt
-        if need > 0 and need * 2 < room:
-            fitted.spacing[slot.key] = round(min(_MAX_SPACING, 0.6 * room / need), 2)
 
 
 # --- 표 -------------------------------------------------------------------------------------------
@@ -1039,29 +1021,17 @@ def _table_pages(table: Table, area: _Box, size: int) -> _TableLayout:
 
 # --- 부품: 코드가 그리는 도형 (설계 16 §5) ------------------------------------------------------------
 
-_ACCENTS = ("accent1", "accent2", "accent3")
-"""항목마다 돌아가며 쓰는 강조 색 (테마 색이라 사용자 템플릿에서는 그 회사 색이 된다)."""
 
-_STAT_VALUE_SIZES = (48, 40, 32, 28)
-_STAT_LABEL_SIZES = (18, 16, 14)
+_STAT_VALUE_SIZES = (40, 32, 28)
+_STAT_LABEL_SIZES = (16, 14)
 _STAT_INSET_PT = 7.2
-_CARD_SIZES = (
-    (28, 20),
-    (26, 20),
-    (24, 18),
-    (22, 16),
-    (20, 16),
-    (20, 14),
-    (18, 14),
-    (18, 12),
-    (16, 12),
-)
+_CARD_SIZES = ((24, 18), (22, 16), (20, 16), (20, 14), (18, 14), (18, 12), (16, 12))
 """카드의 ``(머리, 설명)`` 글꼴 크기 (큰 것부터)."""
-_STEP_SIZES = ((24, 18), (22, 18), (22, 16), (20, 16), (18, 14), (16, 14), (16, 12), (14, 12))
+_STEP_SIZES = ((20, 16), (18, 14), (16, 14), (16, 12), (14, 12))
 """단계·연표의 ``(머리, 설명)`` 글꼴 크기."""
 _QUOTE_SIZES = (32, 30, 28, 26, 24, 22, 20)
 _SOURCE_SIZE = 18
-_AGENDA_SIZES = (28, 26, 24, 22, 20, 18, 16)
+_AGENDA_SIZES = (24, 22, 20, 18, 16)
 
 
 def _pt(emu: int) -> float:
@@ -1150,7 +1120,7 @@ def _columns(count: int, area: _Box, gap: int) -> tuple[int, list[int]]:
 
 
 def _stats_parts(where: str, stats: list[Stat], area: _Box) -> tuple[list[str], list[_Prim]]:
-    """수치 2~4개: 위 강조선, 큰 숫자(48pt 부터), 아래 설명."""
+    """수치 2~4개: 둥근 상자 안에 큰 숫자(40pt 부터)와 아래 설명."""
     width, xs = _columns(len(stats), area, _emu_in(0.3))
     inner = _pt(width) - 2 * _STAT_INSET_PT
     problems: list[str] = []
@@ -1166,12 +1136,10 @@ def _stats_parts(where: str, stats: list[Stat], area: _Box) -> tuple[list[str], 
             value_size = min(value_size, size)
     if problems:
         return problems, []
-    band = _emu_in(0.06)
-    room = _pt(area.h - band) - 2 * _STAT_INSET_PT
+    room = _pt(area.h) - 2 * _STAT_INSET_PT
 
-    def paragraphs(i: int, stat: Stat, label_size: int) -> list[_Para]:
-        color = _ACCENTS[i % len(_ACCENTS)]
-        found = [_Para(_one_line(stat.value), value_size, bold=True, color=color, align="ctr")]
+    def paragraphs(stat: Stat, label_size: int) -> list[_Para]:
+        found = [_Para(_one_line(stat.value), value_size, bold=True, color="accent1", align="ctr")]
         if stat.label.strip():
             found.append(_Para(_one_line(stat.label), label_size, align="ctr", before=6.0))
         return found
@@ -1180,28 +1148,28 @@ def _stats_parts(where: str, stats: list[Stat], area: _Box) -> tuple[list[str], 
         (
             s
             for s in _STAT_LABEL_SIZES
-            if max(_block(paragraphs(i, st, s), inner) for i, st in enumerate(stats)) <= room
+            if max(_block(paragraphs(st, s), inner) for st in stats) <= room
         ),
         None,
     )
     if chosen is None:
         longest = max(range(len(stats)), key=lambda i: len(stats[i].label))
         return [f"{where} stat {longest + 1} label is too long; keep it to a few words"], []
-    need = max(_block(paragraphs(i, st, chosen), inner) for i, st in enumerate(stats))
-    height = min(area.h - band, max(_emu_pt(need + 2 * _STAT_INSET_PT), _emu_in(1.8)))
-    top = area.y + (area.h - band - height) // 2
+    need = max(_block(paragraphs(st, chosen), inner) for st in stats)
+    height = min(area.h, max(_emu_pt(need + 2 * _STAT_INSET_PT), _emu_in(1.8)))
+    top = area.y + (area.h - height) // 2
     prims: list[_Prim] = []
     for i, (stat, x) in enumerate(zip(stats, xs, strict=True)):
-        color = _ACCENTS[i % len(_ACCENTS)]
-        prims.append(_Prim(f"강조선 {i + 1}", x, top, width, band, fill=color))
         prims.append(
             _Prim(
                 f"수치 {i + 1}",
                 x,
-                top + band,
+                top,
                 width,
                 height,
-                paragraphs=tuple(paragraphs(i, stat, chosen)),
+                geometry="roundRect",
+                fill="bg2",
+                paragraphs=tuple(paragraphs(stat, chosen)),
                 anchor="ctr",
                 inset=_emu_pt(_STAT_INSET_PT),
             )
@@ -1210,12 +1178,11 @@ def _stats_parts(where: str, stats: list[Stat], area: _Box) -> tuple[list[str], 
 
 
 def _cards_parts(where: str, items: list[Item], area: _Box) -> tuple[list[str], list[_Prim]]:
-    """카드 2~4개 가로: 위 강조 색 띠, 굵은 머리, 짧은 설명."""
+    """카드 2~4개 가로: 바탕 상자 안에 굵은 머리와 짧은 설명."""
     width, xs = _columns(len(items), area, _emu_in(0.3))
     inset = 14.4
-    band = _emu_in(0.08)
     inner = _pt(width) - 2 * inset
-    room = _pt(area.h - band) - 2 * inset
+    room = _pt(area.h) - 2 * inset
 
     def paragraphs(item: Item, heading: int, text: int) -> list[_Para]:
         found = [_Para(_one_line(item.heading), heading, bold=True, color="tx2")]
@@ -1228,20 +1195,18 @@ def _cards_parts(where: str, items: list[Item], area: _Box) -> tuple[list[str], 
             break
     else:
         return [_too_much(f"{where} items", need, room)], []
-    height = min(area.h - band, max(_emu_pt(need + 2 * inset), int(area.h * 0.6)))
-    top = area.y + (area.h - band - height) // 2
+    height = min(area.h, max(_emu_pt(need + 2 * inset), int(area.h * 0.6)))
+    top = area.y + (area.h - height) // 2
     prims: list[_Prim] = []
     for i, (item, x) in enumerate(zip(items, xs, strict=True)):
-        color = _ACCENTS[i % len(_ACCENTS)]
-        prims.append(_Prim(f"카드 바탕 {i + 1}", x, top, width, band + height, fill="bg2"))
-        prims.append(_Prim(f"카드 띠 {i + 1}", x, top, width, band, fill=color))
         prims.append(
             _Prim(
                 f"카드 {i + 1}",
                 x,
-                top + band,
+                top,
                 width,
                 height,
+                fill="bg2",
                 paragraphs=tuple(paragraphs(item, heading, text)),
                 inset=_emu_pt(inset),
             )
@@ -1299,7 +1264,7 @@ def _steps_parts(where: str, items: list[Item], area: _Box) -> tuple[list[str], 
                 circle,
                 circle,
                 geometry="ellipse",
-                fill=_ACCENTS[0],
+                fill="accent1",
                 paragraphs=(_Para(str(i + 1), 28, bold=True, color="bg1", align="ctr"),),
                 anchor="ctr",
             )
@@ -1329,7 +1294,7 @@ def _timeline_parts(where: str, items: list[Item], area: _Box) -> tuple[list[str
     room = _pt(area.h - dot) - 2 * gap - 4 * inset
 
     def label(item: Item, size: int) -> list[_Para]:
-        return [_Para(_one_line(item.heading), size, bold=True, color=_ACCENTS[0], align="ctr")]
+        return [_Para(_one_line(item.heading), size, bold=True, color="accent1", align="ctr")]
 
     def text(item: Item, size: int) -> list[_Para]:
         return _lines_of(item.text, size, align="ctr")
@@ -1372,7 +1337,7 @@ def _timeline_parts(where: str, items: list[Item], area: _Box) -> tuple[list[str
                 dot,
                 dot,
                 geometry="ellipse",
-                fill=_ACCENTS[0],
+                fill="accent1",
                 line="bg1",
                 line_pt=2.0,
             )
@@ -1392,7 +1357,7 @@ def _timeline_parts(where: str, items: list[Item], area: _Box) -> tuple[list[str
 
 
 def _quote_parts(where: str, quote: str, source: str, area: _Box) -> tuple[list[str], list[_Prim]]:
-    """인용: 큰 따옴표, 인용문, 오른쪽 아래 출처."""
+    """인용: 가운데 인용문과 오른쪽 아래 출처."""
     margin = _emu_in(1.2)
     width = area.w - 2 * margin
     inner = _pt(width)
@@ -1417,17 +1382,7 @@ def _quote_parts(where: str, quote: str, source: str, area: _Box) -> tuple[list[
     quote_h = _emu_pt(need)
     block = quote_h + (_emu_pt(12.0 + source_h) if source_paragraph else 0)
     top = area.y + (area.h - block) // 2
-    prims = [
-        _Prim(
-            "따옴표",
-            area.x + _emu_in(0.15),
-            max(area.y, top - _emu_in(0.5)),
-            _emu_in(1.0),
-            _emu_in(1.3),
-            paragraphs=(_Para("“", 96, bold=True, color=_ACCENTS[0]),),
-        ),
-        _Prim("인용", area.x + margin, top, width, quote_h, paragraphs=paragraphs),
-    ]
+    prims = [_Prim("인용", area.x + margin, top, width, quote_h, paragraphs=paragraphs)]
     if source_paragraph:
         prims.append(
             _Prim(
@@ -1465,7 +1420,6 @@ def _agenda_parts(where: str, items: list[Item], area: _Box) -> tuple[list[str],
         need = max(_block([_Para(_one_line(i.heading), _AGENDA_SIZES[-1])], inner) for i in items)
         return [_too_much(f"{where} items", need, _pt(row) - 4)], []
     top = area.y + (area.h - row * per) // 2
-    thin = _emu_in(0.015)
     prims: list[_Prim] = []
     for index, item in enumerate(items):
         column, place = divmod(index, per)
@@ -1478,7 +1432,7 @@ def _agenda_parts(where: str, items: list[Item], area: _Box) -> tuple[list[str],
                 badge,
                 badge,
                 geometry="ellipse",
-                fill=_ACCENTS[0],
+                fill="accent1",
                 paragraphs=(
                     _Para(
                         str(index + 1),
@@ -1503,17 +1457,6 @@ def _agenda_parts(where: str, items: list[Item], area: _Box) -> tuple[list[str],
                 inset=_emu_pt(3.6),
             )
         )
-        if place < per - 1 and index < count - 1:
-            prims.append(
-                _Prim(
-                    f"목차 구분선 {index + 1}",
-                    x + shift,
-                    y + row - thin,
-                    width - shift,
-                    thin,
-                    fill="bg2",
-                )
-            )
     return [], prims
 
 
@@ -1649,7 +1592,7 @@ def _pages(
     notes: list[str] = []
     for number, slide in enumerate(slides, first):
         choice = plan.choices[slide.kind]
-        slots = _slots(number, slide, choice, plan)
+        slots = _slots(number, slide, choice)
         fitted, found = _fit(slots)
         problems += found
         if slide.kind != "table":
@@ -1682,9 +1625,6 @@ def _pages(
             )
         pages += [_Page(slide, choice, slots, fitted, [], layout, rows) for rows in layout.pages]
     _even_out([page.fitted for page in pages])
-    if plan.default:
-        for page in pages:
-            _spread(page.fitted, page.slots)
     return pages, problems, notes
 
 
@@ -1718,7 +1658,7 @@ def build_presentation(
     check_slides(slides)
     slides = _fill_agenda(slides)
     doc = PptxDocument.from_bytes(template if template is not None else default_template())
-    plan = _analyse(doc, default=template is None)
+    plan = _analyse(doc)
     pages, problems, notes = _pages(slides, plan)
     if problems:
         raise EditError(
@@ -1891,10 +1831,8 @@ def _add_slide(
             for paragraph in body.findall(_a("p")):
                 _no_bullet(paragraph)
         size = page.fitted.sizes.get(key)
-        if size is not None and (plan.default or size < ph.box.size):
+        if size is not None and size < ph.box.size:
             _set_sizes(body, size, bullets=key in ("body", "left", "right") and not plain)
-        if (spacing := page.fitted.spacing.get(key)) is not None and spacing > 1:
-            _set_spacing(body, spacing)
         _autofit(body)
         filled.add(shape)
         return body
@@ -1909,8 +1847,6 @@ def _add_slide(
         put(slots["body"], _outline(slide.body or ""), "body")
     elif slide.kind == "two_column":
         _fill_columns(slide, choice, put)
-        if choice.mode == "four":
-            _draw(root, _heading_rules(slide, choice))
     elif slide.kind == "table" and page.table is not None and page.rows is not None:
         assert isinstance(slide.table, Table) and choice.area is not None
         _table_frame(root, slide.table, page.table, page.rows, choice.area)
@@ -1941,42 +1877,6 @@ def _set_sizes(body: etree._Element, size: int, *, bullets: bool) -> None:
         current = _level_size(size, level) if bullets else size
         for run_props in (*paragraph.iter(_a("rPr")), *paragraph.iter(_a("endParaRPr"))):
             run_props.set("sz", str(current * 100))
-
-
-def _set_spacing(body: etree._Element, spacing: float) -> None:
-    """문단마다 줄 간격을 ``spacing`` 배로 (``a:lnSpc`` 는 ``a:pPr`` 의 첫 자식이어야 한다)."""
-    for paragraph in body.findall(_a("p")):
-        props = paragraph.find(_a("pPr"))
-        if props is None:
-            props = paragraph.makeelement(_a("pPr"))
-            paragraph.insert(0, props)
-        for old in props.findall(_a("lnSpc")):
-            props.remove(old)
-        line = props.makeelement(_a("lnSpc"))
-        etree.SubElement(line, _a("spcPct"), {"val": str(round(spacing * 100000))})
-        props.insert(0, line)
-
-
-def _heading_rules(slide: SlideContent, choice: _Choice) -> list[_Prim]:
-    """2단 소제목 아래의 강조선 (소제목 자리표시자가 따로 있는 레이아웃만)."""
-    rules: list[_Prim] = []
-    for side in ("left", "right"):
-        column: Column | None = getattr(slide, side)
-        if column is None or not column.heading.strip():
-            continue
-        box = choice.slots[f"{side}_heading"].box
-        thick = _emu_in(0.03)
-        rules.append(
-            _Prim(
-                f"소제목 선 {side}",
-                box.x + box.insets[0],
-                box.y + box.h,
-                box.w - box.insets[0] - box.insets[2],
-                thick,
-                fill=_ACCENTS[0],
-            )
-        )
-    return rules
 
 
 _SLIDE_NUMBER_FIELD = "{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}"

@@ -1,6 +1,7 @@
 """PPTX 6a 디자인 기반 테스트 (설계 ``works/pptx/16-advanced.md``).
 
-글꼴 크기 자동 맞춤(§4), 새 부품 다섯 개와 다듬은 수치(§5), 기존 덱에 부품 넣기(§6), 슬라이드 번호(§3).
+글꼴 크기 자동 맞춤(§4, 넘칠 때만 줄인다), 새 부품 다섯 개와 수치(§5, 꾸밈 없이), 기존 덱에 부품 넣기(§6),
+슬라이드 번호(§3).
 만든 파일은 모두 구조 검사(``presentation_problems``)를 통과해야 한다.
 """
 
@@ -72,32 +73,30 @@ def text(shape: etree._Element) -> list[str]:
 # --- 글꼴 크기 자동 맞춤 (§4) ---------------------------------------------------------------------
 
 
-def test_short_text_gets_the_largest_size_and_wider_spacing():
+def test_text_that_fits_keeps_the_template_sizes():
     deck, doc = build(SlideContent("bullets", "요약", body="하나\n  둘"))
     root = slide_xml(deck.data, doc, 1)
-    assert sizes(placeholder(root, "title")) == [32]
-    body = placeholder(root, "obj")
-    assert sizes(body) == [28, 24]  # 수준 2는 4pt 작다
-    spacing = body.find(".//a:pPr/a:lnSpc/a:spcPct", NS)
-    assert spacing is not None and int(spacing.get("val")) == 150000
+    for kind in ("title", "obj"):
+        shape = placeholder(root, kind)
+        assert all(r.get("sz") is None for r in shape.iterfind(".//a:rPr", NS))
+        assert shape.find(".//a:lnSpc", NS) is None  # 줄 간격도 템플릿 그대로
 
 
 def test_long_text_shrinks_instead_of_failing():
-    body = "\n".join(f"{i}번째 항목은 조금 길게 쓴 설명이다" for i in range(9))
+    body = "\n".join(f"{i}번째 항목은 조금 길게 쓴 설명이다" for i in range(12))
     deck, doc = build(SlideContent("bullets", "목록", body=body))
-    size = sizes(placeholder(slide_xml(deck.data, doc, 1), "obj"))[0]
-    assert 18 <= size < 28
+    assert sizes(placeholder(slide_xml(deck.data, doc, 1), "obj"))[0] == 18  # 템플릿 20pt
 
 
-def test_sizes_are_evened_out_across_the_deck():
-    long_body = "\n".join(f"{i}번째 항목은 조금 길게 쓴 설명이다" for i in range(9))
+def test_only_the_slide_that_overflows_shrinks():
+    long_body = "\n".join(f"{i}번째 항목은 조금 길게 쓴 설명이다" for i in range(12))
     deck, doc = build(
         SlideContent("bullets", "짧음", body="하나"),
         SlideContent("bullets", "김", body=long_body),
     )
-    short = sizes(placeholder(slide_xml(deck.data, doc, 1), "obj"))[0]
-    long = sizes(placeholder(slide_xml(deck.data, doc, 2), "obj"))[0]
-    assert long < 28 and short == min(28, long + 4)
+    short = placeholder(slide_xml(deck.data, doc, 1), "obj")
+    assert all(r.get("sz") is None for r in short.iterfind(".//a:rPr", NS))
+    assert sizes(placeholder(slide_xml(deck.data, doc, 2), "obj"))[0] == 18
 
 
 def test_user_template_keeps_its_sizes_when_the_text_fits():
@@ -133,20 +132,19 @@ ITEMS = [
 ]
 
 
-def test_cards_draw_a_card_band_and_text_per_item_in_theme_colors():
+def test_cards_draw_a_box_with_text_per_item_in_theme_colors():
     deck, doc = build(SlideContent("cards", "한눈에", items=ITEMS))
     root = slide_xml(deck.data, doc, 1)
     assert [doc.slides[0].layout] == ["제목만"]
-    assert len(shapes(root, "카드 바탕")) == len(shapes(root, "카드 띠")) == 3
     cards = shapes(root, "카드 ")
-    texts = [text(c) for c in cards if c.find(".//a:t", NS) is not None]
+    texts = [text(c) for c in cards]
     assert texts == [
         ["효율", "토큰당 3B만 계산"],
         ["성능", "같은 크기보다 높다"],
         ["개방", "Apache 2.0"],
     ]
-    bands = [s.find(".//a:solidFill/a:schemeClr", NS).get("val") for s in shapes(root, "카드 띠")]
-    assert bands == ["accent1", "accent2", "accent3"]
+    fills = [s.find(".//a:solidFill/a:schemeClr", NS).get("val") for s in cards]
+    assert fills == ["bg2", "bg2", "bg2"]
     assert root.find(".//a:srgbClr", NS) is None  # 색은 모두 테마 색
 
 
@@ -178,6 +176,7 @@ def test_quote_and_source():
     root = slide_xml(deck.data, doc, 1)
     assert text(shapes(root, "인용")[0]) == ["작게 계산하고 크게 낸다"]
     assert text(shapes(root, "출처")[0]) == ["— AI팀"]
+    assert shapes(root, "따옴표") == []  # 꾸밈 도형은 그리지 않는다
 
 
 def test_agenda_lists_section_titles_without_their_numbers():
@@ -189,6 +188,7 @@ def test_agenda_lists_section_titles_without_their_numbers():
     root = slide_xml(deck.data, doc, 1)
     entries = [text(s) for s in shapes(root, "목차 ") if s.find(".//a:t", NS) is not None]
     assert entries == [["1"], ["현황"], ["2"], ["계획"]]
+    assert shapes(root, "목차 구분선") == []
 
 
 def test_agenda_without_items_needs_two_sections():
@@ -196,14 +196,14 @@ def test_agenda_without_items_needs_two_sections():
         build(SlideContent("agenda", "목차"), SlideContent("section", "하나"))
 
 
-def test_stats_have_accent_rules_and_large_values():
+def test_stats_draw_boxes_without_decoration():
     deck, doc = build(
         SlideContent("stats", "성과", stats=[Stat("42%", "증가"), Stat("1.2만", "가입")])
     )
     root = slide_xml(deck.data, doc, 1)
-    assert len(shapes(root, "강조선")) == 2
+    assert shapes(root, "강조선") == []
     first = shapes(root, "수치 1")[0]
-    assert text(first) == ["42%", "증가"] and sizes(first)[0] == 48
+    assert text(first) == ["42%", "증가"] and sizes(first)[0] == 40
 
 
 def test_item_counts_and_fields_are_checked():
@@ -234,14 +234,14 @@ def test_too_much_card_text_fails_with_a_cut():
 def test_user_template_parts_use_its_theme():
     deck, doc = build(SlideContent("cards", "카드", items=ITEMS), template=FIXTURE.read_bytes())
     root = slide_xml(deck.data, doc, 1)
-    assert len(shapes(root, "카드 띠")) == 3 and root.find(".//a:srgbClr", NS) is None
+    assert len(shapes(root, "카드 ")) == 3 and root.find(".//a:srgbClr", NS) is None
 
 
-def test_two_column_headings_get_a_rule():
+def test_two_column_draws_nothing_over_the_template():
     deck, doc = build(
         SlideContent("two_column", "비교", left=Column("전", "a"), right=Column("후", "b"))
     )
-    assert len(shapes(slide_xml(deck.data, doc, 1), "소제목 선")) == 2
+    assert shapes(slide_xml(deck.data, doc, 1), "소제목 선") == []
 
 
 # --- 기존 덱에 부품 넣기 (§6) ---------------------------------------------------------------------
