@@ -252,27 +252,27 @@ def master(layout_count: int) -> str:
         + bar(5, 0.7, 1.5, 0.9, 0.06, "accent1")
     )
     title_style = (
-        f'<a:titleStyle><a:lvl1pPr algn="l" defTabSz="{emu(0.5)}" rtl="0" eaLnBrk="1" '
+        f'<p:titleStyle><a:lvl1pPr algn="l" defTabSz="{emu(0.5)}" rtl="0" eaLnBrk="1" '
         'latinLnBrk="0" hangingPunct="1"><a:lnSpc><a:spcPct val="100000"/></a:lnSpc>'
         '<a:spcBef><a:spcPct val="0"/></a:spcBef><a:buNone/><a:defRPr sz="3200" b="1" '
         'kern="1200"><a:solidFill><a:schemeClr val="tx2"/></a:solidFill><a:latin '
         'typeface="+mj-lt"/><a:ea typeface="+mj-ea"/><a:cs typeface="+mj-cs"/></a:defRPr>'
-        "</a:lvl1pPr></a:titleStyle>"
+        "</a:lvl1pPr></p:titleStyle>"
     )
     body_style = (
-        "<a:bodyStyle>"
+        "<p:bodyStyle>"
         + level(1, 20, bullet="•")
         + level(2, 18, bullet="–")
         + level(3, 16, bullet="•")
         + level(4, 14, bullet="–")
         + level(5, 14, bullet="•")
-        + "</a:bodyStyle>"
+        + "</p:bodyStyle>"
     )
     other_style = (
-        '<a:otherStyle><a:defPPr><a:defRPr lang="ko-KR"/></a:defPPr><a:lvl1pPr marL="0" '
+        '<p:otherStyle><a:defPPr><a:defRPr lang="ko-KR"/></a:defPPr><a:lvl1pPr marL="0" '
         f'algn="l" defTabSz="{emu(0.5)}"><a:defRPr sz="1800" kern="1200"><a:solidFill>'
         '<a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea '
-        'typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl1pPr></a:otherStyle>'
+        'typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl1pPr></p:otherStyle>'
     )
     ids = "".join(
         f'<p:sldLayoutId id="{2147483649 + i}" r:id="rId{i + 1}"/>' for i in range(layout_count)
