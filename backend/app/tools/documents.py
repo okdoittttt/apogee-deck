@@ -3,7 +3,8 @@
 - ``read_document``: 첨부·프로젝트 문서 읽기.
 - ``search_project``: 프로젝트 문서 검색.
 - ``view_document_for_edit``, ``edit_document``: 첨부 문서를 줄(텍스트)·문단(DOCX) 번호로 보고, 고쳐서 수정본 만들기.
-- ``create_document``: 새 문서(TXT·MD·CSV) 만들기.
+- ``create_document``: 새 문서(TXT·MD·CSV·DOCX) 만들기.
+- ``create_presentation``: 새 PowerPoint 발표자료 만들기.
 """
 
 import uuid
@@ -22,6 +23,7 @@ from app.documents import service as documents
 from app.documents.editing import service as editing
 from app.documents.editing.docx import LINE_BREAK, WALL, ParagraphView
 from app.documents.editing.docx_objects import PROPERTY_LABELS
+from app.documents.editing.pptx_create import Column, SlideContent, Stat, Table, TableSource
 from app.documents.editing.text import (
     SLIDE_OPS,
     Change,
@@ -982,3 +984,197 @@ def make_create_document(settings: Settings) -> BaseTool:
         return text, artifact
 
     return create_document
+
+
+class ColumnArg(BaseModel):
+    """``two_column`` 슬라이드의 한쪽 (모델이 채우는 인자라 설명은 영어로 쓴다)."""
+
+    model_config = _MODEL_FACING
+
+    heading: str = Field(default="", description="Short heading of this side.")
+    body: str = Field(
+        description="Bullet lines, one per line. Indent a line by two spaces to nest it."
+    )
+
+
+class StatArg(BaseModel):
+    """``stats`` 슬라이드의 수치 하나 (모델이 채우는 인자라 설명은 영어로 쓴다)."""
+
+    model_config = _MODEL_FACING
+
+    value: str = Field(description='The number to show large, short (for example "42%", "1.2만").')
+    label: str = Field(default="", description="A few words saying what the number is.")
+
+
+class TableArg(BaseModel):
+    """``table`` 슬라이드의 표 (모델이 채우는 인자라 설명은 영어로 쓴다)."""
+
+    model_config = _MODEL_FACING
+
+    columns: list[str] = Field(
+        default_factory=list,
+        description=("Header row. With source, the CSV columns to include (all columns if empty)."),
+    )
+    rows: list[list[str]] = Field(
+        default_factory=list, description="Body rows, one list of cells per row (not with source)."
+    )
+    source: str | None = Field(
+        default=None,
+        description=(
+            "document_id of a CSV document attached to this conversation. Its cells are "
+            "copied exactly, so prefer this over copying numbers into rows."
+        ),
+    )
+
+
+class SlideSpec(BaseModel):
+    """``create_presentation`` 의 슬라이드 하나 (모델이 채우는 인자라 설명은 영어로 쓴다)."""
+
+    model_config = _MODEL_FACING
+
+    kind: Literal["title", "section", "bullets", "two_column", "table", "stats", "closing"] = Field(
+        description=(
+            "title: cover (title + subtitle). section: divider between parts (title + "
+            "subtitle). bullets: title + body. two_column: title + left + right, for "
+            "comparisons. table: title + table. stats: title + 2 to 4 key numbers. "
+            "closing: last slide (title + subtitle)."
+        )
+    )
+    title: str = Field(description="Slide title, short (one line).")
+    subtitle: str | None = Field(
+        default=None, description="title, section and closing only: one or two short lines."
+    )
+    body: str | None = Field(
+        default=None,
+        description=(
+            "bullets only: bullet lines, one per line. Indent a line by two spaces to nest it. "
+            "Keep it to about 3 to 6 short lines."
+        ),
+    )
+    left: ColumnArg | None = Field(default=None, description="two_column only: left side.")
+    right: ColumnArg | None = Field(default=None, description="two_column only: right side.")
+    table: TableArg | None = Field(default=None, description="table only.")
+    stats: list[StatArg] | None = Field(default=None, description="stats only: 2 to 4 numbers.")
+    notes: str | None = Field(default=None, description="Speaker notes for this slide.")
+
+    def content(self) -> SlideContent:
+        """``pptx_create`` 가 받는 모양으로 바꾼다."""
+        table: Table | TableSource | None = None
+        if self.table is not None:
+            if self.table.source:
+                table = TableSource(self.table.source, list(self.table.columns))
+            else:
+                table = Table(list(self.table.columns), [list(r) for r in self.table.rows])
+        return SlideContent(
+            kind=self.kind,
+            title=self.title,
+            subtitle=self.subtitle,
+            body=self.body,
+            left=Column(self.left.heading, self.left.body) if self.left else None,
+            right=Column(self.right.heading, self.right.body) if self.right else None,
+            table=table,
+            stats=[Stat(s.value, s.label) for s in self.stats] if self.stats else None,
+            notes=self.notes,
+        )
+
+
+def make_create_presentation(settings: Settings) -> BaseTool:
+    """슬라이드 종류와 칸별 글로 새 PowerPoint 발표자료를 만드는 도구를 만든다 (설계 ``works/pptx/15-create.md``).
+
+    만든 문서는 ``create_document`` 와 같은 artifact(``{"documents": [...]}``)로 화면에 준다.
+
+    Args:
+        settings: 앱 설정 (최대 크기, 파싱을 기다릴 시간, 문서 속성의 만든 이).
+
+    Returns:
+        ``create_presentation`` 도구.
+    """
+
+    @tool(parse_docstring=True, response_format="content_and_artifact")
+    async def create_presentation(
+        filename: str,
+        slides: list[SlideSpec],
+        config: RunnableConfig,
+        template_document_id: str | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Create a new PowerPoint presentation (.pptx) that the user can download.
+
+        Use it when the user asks for slides, a presentation or a PowerPoint file. Choose a
+        kind for each slide and write only its text; the layout, fonts and colors come from
+        the template. A usual deck: title, then sections with bullets, two_column, table or
+        stats slides, then closing. Keep slides short: a slide title in one line, about 3 to
+        6 bullet lines of a few words each. For data in an attached CSV, use a table slide
+        with table.source so the numbers are copied exactly; long tables continue on extra
+        slides automatically. Put details the presenter should say in notes, not on the
+        slide. Charts and pictures cannot be added yet.
+
+        If some text does not fit, nothing is created and the error lists the parts to
+        shorten; call again with all the slides, shortening only those parts. To change the
+        presentation later, use edit_document with the document_id this returns.
+
+        Args:
+            filename: File name ending with .pptx, in the user's language (for example
+                "분기-보고.pptx").
+            slides: The slides in order.
+            config: Run configuration (injected, not visible to the model).
+            template_document_id: The document_id of an attached PowerPoint presentation
+                whose design (layouts, colors, fonts) to use. Its own slides are not kept.
+        """
+        try:
+            async with SessionLocal() as session:
+                created = await editing.create_new_presentation(
+                    session,
+                    _storage(),
+                    conversation_id=_conversation_id(config),
+                    filename=filename,
+                    slides=[slide.content() for slide in slides],
+                    max_bytes=settings.document_max_bytes,
+                    parse_wait=settings.document_edit_parse_wait_seconds,
+                    author=settings.document_edit_author,
+                    template_document_id=template_document_id or None,
+                )
+        except EditError as exc:
+            message = str(exc)
+            if "no file was made" not in message:
+                message += " No file was created."
+            raise EditError(message, exc.index) from exc
+        lines = [
+            (
+                f"Presentation created. document_id: {created.id}, filename: {created.filename} "
+                f"({len(created.slides)} slides, {created.size_bytes:,} bytes)."
+            ),
+            "Slides: " + "; ".join(created.slides) + ".",
+        ]
+        if created.template_id is not None:
+            lines.append(f"It uses the design of {created.template_id}.")
+        lines.extend(created.notes)
+        lines.append(
+            "The app shows the file and a slide preview under your answer so the user can "
+            "download it. Briefly describe the deck instead of repeating every slide. To change "
+            "it, use edit_document with this document_id."
+        )
+        if created.status == "processing":
+            lines.append(
+                "The file is saved and can be downloaded, but its text is still being prepared, "
+                "so read_document cannot show it yet."
+            )
+        elif created.status == "failed":
+            lines.append(
+                "The file is saved and can be downloaded, but its text could not be prepared. "
+                "Use view_document_for_edit to check it."
+            )
+        artifact = {
+            "documents": [
+                {
+                    "document_id": str(created.id),
+                    "filename": created.filename,
+                    "revision": 1,
+                    "source_document_id": None,
+                    "kind": "pptx",
+                    "size_bytes": created.size_bytes,
+                }
+            ]
+        }
+        return "\n".join(lines), artifact
+
+    return create_presentation

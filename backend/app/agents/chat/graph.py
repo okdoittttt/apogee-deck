@@ -75,6 +75,7 @@ TOOL_NAMES = (
     "view_document_for_edit",
     "edit_document",
     "create_document",
+    "create_presentation",
     "search_project",
     "remember",
     "forget",

@@ -157,6 +157,7 @@ async def test_reasoning_tool_call_and_answer(monkeypatch, fake_google):
         "view_document_for_edit",
         "edit_document",
         "create_document",
+        "create_presentation",
     ]
     # 두 번째 호출에는 도구 호출과 그 결과가 이어서 들어간다
     parts = [p for c in second["contents"] for p in c.parts]

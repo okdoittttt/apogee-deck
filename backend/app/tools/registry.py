@@ -19,6 +19,7 @@ from langchain_core.tools import BaseTool
 from app.core.config import Settings
 from app.tools.documents import (
     make_create_document,
+    make_create_presentation,
     make_edit_document,
     make_read_document,
     make_search_project,
@@ -86,7 +87,7 @@ GROUPS: dict[str, ToolGroup] = {
             "documents",
             "Is `latest_message` asking about an attached file or a project document, "
             "asking to change, fix or add to an attached file, or asking to create a file "
-            "(text, markdown or CSV)?",
+            "(a Word document, slides or a presentation, text, markdown or CSV)?",
         ),
         ToolGroup(
             "memory",
@@ -154,6 +155,11 @@ TOOLS: dict[str, ToolSpec] = {
     "create_document": ToolSpec(
         make_create_document,
         ToolLabel(running="문서 만드는 중", done="문서 만듦"),
+        "documents",
+    ),
+    "create_presentation": ToolSpec(
+        make_create_presentation,
+        ToolLabel(running="발표자료 만드는 중", done="발표자료 만듦"),
         "documents",
     ),
     "search_project": ToolSpec(

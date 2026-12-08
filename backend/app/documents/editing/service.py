@@ -17,13 +17,14 @@
 """
 
 import asyncio
+import csv
 import hashlib
 import io
 import logging
 import re
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 
 from PIL import Image, UnidentifiedImageError
@@ -38,6 +39,7 @@ from app.documents.editing.docx import DEFAULT_AUTHOR, DocxDocument
 from app.documents.editing.docx_create import build_docx
 from app.documents.editing.docx_objects import ImageData
 from app.documents.editing.pptx import PptxDocument
+from app.documents.editing.pptx_create import SlideContent, Table, TableSource, build_presentation
 from app.documents.editing.text import Change, Edit, EditError, TextShape
 from app.documents.formats import MIME_TYPES, DocumentKind, safe_filename
 from app.documents.service import storage_key
@@ -618,6 +620,8 @@ async def create_new_document(
     name = safe_filename(filename)
     stem, dot, ext = name.rpartition(".")
     kind = NEW_DOCUMENT_KINDS.get(ext.lower()) if dot and stem else None
+    if dot and stem and ext.lower() == "pptx":
+        raise EditError("To create a PowerPoint presentation, use create_presentation.")
     if kind is None:
         raise EditError(
             f"Cannot create {name!r}: the filename must end with .docx, .txt, .md or .csv "
@@ -674,6 +678,147 @@ async def create_new_document(
         notes=created.notes,
         template_id=template_id,
     )
+
+
+@dataclass(frozen=True)
+class NewPresentation:
+    """새로 만든 발표자료.
+
+    Attributes:
+        id: 문서 ID.
+        filename: 파일 이름.
+        size_bytes: 파일 크기.
+        slides: 슬라이드마다 한 줄 (예: ``'3 bullets "추진 일정"'``).
+        status: 파싱을 기다린 결과 (``ready``·``processing``·``failed``).
+        notes: 결과에 덧붙일 설명 (영어, 레이아웃 대체·표 나눔 등).
+        template_id: 디자인으로 쓴 문서 ID (없으면 ``None``, 기본 템플릿).
+    """
+
+    id: uuid.UUID
+    filename: str
+    size_bytes: int
+    slides: list[str]
+    status: str
+    notes: list[str] = field(default_factory=list)
+    template_id: uuid.UUID | None = None
+
+
+async def create_new_presentation(
+    session: AsyncSession,
+    storage: ObjectStorage,
+    *,
+    conversation_id: str,
+    filename: str,
+    slides: Sequence[SlideContent],
+    max_bytes: int,
+    parse_wait: float = 0.0,
+    author: str = DEFAULT_AUTHOR,
+    template_document_id: str | None = None,
+) -> NewPresentation:
+    """슬라이드 목록으로 새 PowerPoint 발표자료를 만들어 지금 대화에 붙인다 (설계 ``works/pptx/15-create.md``).
+
+    표의 ``TableSource`` 는 지금 대화의 CSV 문서를 읽어 그대로 넣는다.
+
+    Args:
+        session: DB 세션. 이 함수가 commit 한다.
+        storage: 첨부 저장소.
+        conversation_id: 지금 대화 ID (서버가 정한 값).
+        filename: 파일 이름 (모델이 넘긴 값). ``.pptx`` 가 아니면 붙인다.
+        slides: 만들 슬라이드 (모델이 쓴 것).
+        max_bytes: 최대 크기 (``Settings.document_max_bytes``).
+        parse_wait: 파싱을 기다릴 최대 시간(초). 넘기면 파싱은 백그라운드에서 이어진다.
+        author: 문서 속성의 만든 이.
+        template_document_id: 디자인으로 쓸 지금 대화의 PPTX (모델이 넘긴 값). 기존 슬라이드는 지운다.
+
+    Returns:
+        만든 발표자료.
+
+    Raises:
+        EditError: 칸이 잘못됐거나 넘칠 때, 표 원본이 지금 대화의 CSV 가 아니거나 없는 열을 골랐을 때,
+            템플릿이 지금 대화의 PPTX 가 아니거나 쓸 수 없을 때, 너무 클 때, 대화를 찾을 수 없을 때.
+    """
+    name = safe_filename(filename)
+    stem, dot, _ = name.rpartition(".")
+    name = safe_filename(f"{stem if dot and stem else name}.pptx")
+    template: bytes | None = None
+    template_id: uuid.UUID | None = None
+    if template_document_id:
+        loaded = await load_editable(
+            session, storage, document_id=template_document_id, conversation_id=conversation_id
+        )
+        if not isinstance(loaded, EditablePptx):
+            raise EditError("The template must be a PowerPoint (PPTX) document.")
+        template, template_id = loaded.document.to_bytes(), loaded.source.id
+    resolved = [
+        await _resolve_table(session, storage, conversation_id, number, slide)
+        for number, slide in enumerate(slides, 1)
+    ]
+    created = build_presentation(resolved, template=template, author=author)
+    doc = await _store_new_document(
+        session,
+        storage,
+        conversation_id=conversation_id,
+        filename=name,
+        kind=DocumentKind.PPTX,
+        data=created.data,
+        max_bytes=max_bytes,
+        content=None,
+    )
+    task = documents.schedule_parse(doc.id, created.data, doc.kind, doc.filename)
+    status = await _wait_for_parse(session, doc.id, task, parse_wait)
+    return NewPresentation(
+        doc.id,
+        doc.filename,
+        doc.size_bytes,
+        created.slides,
+        status,
+        notes=created.notes,
+        template_id=template_id,
+    )
+
+
+async def _resolve_table(
+    session: AsyncSession,
+    storage: ObjectStorage,
+    conversation_id: str,
+    number: int,
+    slide: SlideContent,
+) -> SlideContent:
+    """슬라이드의 ``TableSource`` 를 CSV 문서의 칸 그대로인 ``Table`` 로 바꾼다. 아니면 그대로."""
+    source = slide.table
+    if not isinstance(source, TableSource):
+        return slide
+    loaded = await load_editable(
+        session, storage, document_id=source.document_id, conversation_id=conversation_id
+    )
+    if not isinstance(loaded, EditableText) or loaded.source.kind != DocumentKind.CSV:
+        raise EditError(
+            f"slide {number}: table.source must be a CSV document attached to this conversation. "
+            "For other data, write the table columns and rows instead."
+        )
+    rows = [
+        row
+        for row in csv.reader(io.StringIO(loaded.text, newline=""))
+        if any(c.strip() for c in row)
+    ]
+    if not rows:
+        raise EditError(f"slide {number}: the CSV document {source.document_id} is empty.")
+    header = [cell.strip() for cell in rows[0]]
+    picked = list(range(len(header)))
+    if source.columns:
+        lookup = {name.casefold(): i for i, name in enumerate(header)}
+        missing = [c for c in source.columns if c.strip().casefold() not in lookup]
+        if missing:
+            raise EditError(
+                f"slide {number}: the CSV has no column {', '.join(repr(m) for m in missing)}. "
+                f"Its columns are: {', '.join(header)}."
+            )
+        picked = [lookup[c.strip().casefold()] for c in source.columns]
+    table = Table(
+        [header[i] for i in picked],
+        [[row[i].strip() if i < len(row) else "" for i in picked] for row in rows[1:]],
+    )
+    return replace(slide, table=table)
 
 
 async def _store_new_document(
