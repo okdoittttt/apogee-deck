@@ -227,7 +227,8 @@ flowchart TB
 1. ~~0단계: 시험 문서~~ ✅ · ~~1단계 설계·구현~~ ✅ (손 확인만 남음: 앱에서 실제 모델로 PPTX 보기).
 2. ~~2단계(글자 수정) 설계·구현~~ ✅ (`12-text-edit.md`). 손 확인 남음: `works/files/pptx-check/` 를 PowerPoint 로 열기, 앱에서 실제 모델로 고치기.
 3. ~~3단계(슬라이드 구조) 설계·구현~~ ✅ (`13-slides.md`). 손 확인 남음: `works/files/pptx-check/슬라이드-구조.pptx` 를 PowerPoint 로 열기, 구역이 있는 덱(사용자 저장본)으로 다시 시험.
-4. 4단계 설계.
+4. ~~4단계(미리보기) 설계·구현~~ ✅ (`14-preview.md`). 손 확인 남음: 앱 수정본 패널에서 PPTX 그림·바뀐 슬라이드 표시.
+5. 5단계(생성) 설계.
 
 ---
 
@@ -260,3 +261,5 @@ flowchart TB
   - `pptx.py`: op 8개(`add_slide`·`duplicate_slide`·`delete_slide`·`move_slide`·`hide_slide`·`show_slide`·`set_notes`·`delete_shape`), 부분 추가·복사·지우기와 쓰지 않게 된 부분 정리, 구역 목록, 구조 검사 10번(구역).
   - 연결: `Edit`·`DocumentEdit` 의 `slide`·`layout`, 보기 머리의 레이아웃 목록, 결과의 "슬라이드·문단 번호가 바뀌었다", `system.md`.
   - 테스트 1,081개 통과 (3단계에서 새로 32개), `make lint` 통과.
+- 3단계 커밋 `71a8ce2`, 문서 `f66ebf8`.
+- 4단계 설계 `14-preview.md`: 렌더러 셋을 직접 그려 비교 → pptxviewjs (결정 6개 모두 추천안) → 구현 (커밋 전): 백엔드 슬라이드 비교(변경이력 API 의 `slides`·`removed_slides`), 프런트 `PptxPreview`·슬라이드 요약. 비교하다 시험 문서 레이아웃의 자리표시자 높이가 0인 것을 찾았다 (`add_slide` 결과가 이상하게 보이는 이유, 코드 문제 아님).
