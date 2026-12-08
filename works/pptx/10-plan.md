@@ -266,3 +266,4 @@ flowchart TB
 - 4단계 설계 `14-preview.md`: 렌더러 셋을 직접 그려 비교 → pptxviewjs (결정 6개 모두 추천안) → 구현 (커밋 전): 백엔드 슬라이드 비교(변경이력 API 의 `slides`·`removed_slides`), 프런트 `PptxPreview`·슬라이드 요약. 비교하다 시험 문서 레이아웃의 자리표시자 높이가 0인 것을 찾았다 (`add_slide` 결과가 이상하게 보이는 이유, 코드 문제 아님).
 - 4단계 커밋 `be43db0`·`f5ff4b7`, 문서 `1e9664e`.
 - 5단계 설계 `15-create.md` (결정 7개 모두 추천안) → 구현 (커밋 전): 기본 템플릿 스크립트·파일, `pptx_create.py`(템플릿 분석·글자 양 어림·표 나누기·조립), `create_new_presentation`, 도구 `create_presentation`, `system.md` 개요 확인 지침. 시험 문서로 사용자 템플릿을 시험하다 세로 쓰기·캡션 레이아웃이 잘못 골라지는 것을 찾아 규칙을 더했다. 테스트 1,112개 통과 (새로 25개), `make lint` 통과.
+- 6단계 설계 `16-advanced.md` (결정 6개 모두 추천안, 6a → 6b → 6c 로 나눔) → 6a 구현 (커밋 전): 글자 크기 자동 맞춤·덱 고르게·줄 간격, 기본 템플릿 다듬기(32pt 제목·띠·슬라이드 번호), 부품 5개(`cards`·`steps`·`timeline`·`quote`·`agenda`), `add_slide` 의 `slide_spec`, 프롬프트·설명 세 가지. 테스트 1,133개 통과 (새로 21개), `make lint` 통과.
