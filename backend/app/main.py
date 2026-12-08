@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -45,7 +45,7 @@ logging.getLogger("uvicorn.access").addFilter(_RedactApprovalTokens())
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
     """앱 시작/종료 처리.
 
     시작 시 DB 마이그레이션 적용 → 첨부 저장소 준비 → 파싱 중이던 문서를 실패로 표시 →
