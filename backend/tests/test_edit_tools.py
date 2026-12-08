@@ -202,6 +202,8 @@ def test_edit_schema_describes_edits():
         "first_page",
         "levels",
         "properties",
+        "slide",
+        "layout",
     }
     assert {
         "merge",
@@ -495,7 +497,8 @@ async def test_view_pptx_by_slide(monkeypatch):
     tool = document_tools.make_view_document_for_edit(Settings(document_edit_view_max_lines=5))
     out = await tool.ainvoke({"document_id": str(source.id)}, config=CONFIG)
     assert (
-        f"(document_id: {source.id}, PPTX, revision 1)\n(문서 정보: 슬라이드 10장 · 16:9)\n" in out
+        f"(document_id: {source.id}, PPTX, revision 1)\n(문서 정보: 슬라이드 10장 · 16:9 · "
+        "레이아웃: Title Slide, Title and Content, Section Header," in out
     )
     assert "Paragraphs 1-5 of 101. Call again with start=6 to see more." in out
     assert '=== 슬라이드 1 [id 256] · 레이아웃 "Title Slide" ===\n[p1] (제목) 우리 동네' in out
@@ -540,6 +543,44 @@ async def test_edit_pptx_reports_slide_and_place(monkeypatch):
     (doc,) = session.added
     text = PptxDocument.from_bytes(storage.objects[doc.storage_key]).view(1, 999).text
     assert "(본문 · 수준 2) 고장 신고는 평균 1.8일 안에 처리" in text
+
+
+async def test_edit_pptx_slides_reports_changes_and_new_numbers(monkeypatch):
+    source, session, storage = install_pptx(monkeypatch)
+    session.later = ["ready"]
+    monkeypatch.setattr(editing.documents, "schedule_parse", _done)
+    tool = document_tools.make_edit_document(Settings())
+    message = await tool.ainvoke(
+        call(
+            "edit_document",
+            {
+                "document_id": str(source.id),
+                "edits": [
+                    {"op": "delete_slide", "slide": 9},
+                    {
+                        "op": "add_slide",
+                        "layout": "Title and Content",
+                        "new_text": "질문\n- 연락처",
+                    },
+                    {"op": "move_slide", "slide": 10, "target": "8", "position": "before"},
+                    {"op": "add_slide", "layout": "없는 레이아웃"},
+                ],
+            },
+        ),
+        config=CONFIG,
+    )
+    assert "1. deleted slide 9 (id 265, '예비 자료: 집계 기준')" in message.content
+    assert (
+        "2. added a new slide (id 266, layout \"Title and Content\") at the end: '질문' + 1 "
+        "paragraph" in message.content
+    )
+    assert "Slide and paragraph numbers changed in the new version" in message.content
+    assert "- Edit 4: there is no layout named '없는 레이아웃'. Use one of: Title Slide" in (
+        message.content
+    )
+    (doc,) = session.added
+    slides = PptxDocument.from_bytes(storage.objects[doc.storage_key]).slides
+    assert [s.id for s in slides] == [256, 257, 260, 259, 261, 263, 258, 262, 264, 266]
 
 
 def _done(*args):

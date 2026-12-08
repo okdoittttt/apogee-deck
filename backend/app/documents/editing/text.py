@@ -104,7 +104,21 @@ EDIT_OPS = frozenset(
         "set_properties",
     }
 )
-"""수정 종류. 텍스트 형식은 ``replace`` 만, 나머지는 DOCX 에서만 쓴다."""
+"""DOCX 의 수정 종류. 텍스트 형식은 ``replace`` 만 쓴다. PowerPoint 가 쓰는 종류는 ``pptx.PPTX_OPS``."""
+
+SLIDE_OPS = frozenset(
+    {
+        "add_slide",
+        "duplicate_slide",
+        "delete_slide",
+        "move_slide",
+        "hide_slide",
+        "show_slide",
+        "set_notes",
+        "delete_shape",
+    }
+)
+"""PowerPoint 에서만 쓰는 슬라이드 구조 수정 종류."""
 
 
 @dataclass(frozen=True)
@@ -193,6 +207,9 @@ class Edit:
             ``True`` 면 첫 쪽에도 같게 쓴다. ``None`` 이면 손대지 않는다.
         levels: ``insert_toc`` 에서 목차에 넣을 제목 수준 (1~9, 기본 3).
         properties: ``set_properties`` 에서 바꿀 문서 정보.
+        slide: PowerPoint 슬라이드 구조 수정(``SLIDE_OPS``)에서 다룰 슬라이드의 화면 번호 (1부터, 호출을
+            시작할 때의 번호). ``add_slide`` 에서는 새 슬라이드를 넣을 기준 (없으면 맨 끝).
+        layout: ``add_slide`` 에서 새 슬라이드의 레이아웃 이름 (예: ``"Title and Content"``).
     """
 
     old_text: str = ""
@@ -216,6 +233,8 @@ class Edit:
     first_page: bool | None = None
     levels: int | None = None
     properties: DocumentProperties | None = None
+    slide: int | None = None
+    layout: str | None = None
 
 
 @dataclass(frozen=True)

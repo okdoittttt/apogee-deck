@@ -1,18 +1,21 @@
-"""PowerPoint(PPTX) 발표자료를 열고, 슬라이드·문단 번호를 붙여 보여준다.
+"""PowerPoint(PPTX) 발표자료를 열고, 슬라이드·문단 번호를 붙여 보여주고 고친다.
 
-1단계(기반)는 **읽기와 보기**만 한다. 고치기는 2단계에서 이 위에 올린다 (설계: ``works/pptx/11-foundation.md``).
+설계: ``works/pptx/11-foundation.md`` (보기), ``12-text-edit.md`` (글자), ``13-slides.md`` (슬라이드 구조).
 
 - 슬라이드 순서는 ``presentation.xml`` 의 슬라이드 목록(``sldIdLst``) 순서다. 파일 이름의 번호와 다를 수 있다.
 - 슬라이드 안의 도형은 ``spTree`` 순서(PowerPoint 의 읽기 순서)로 읽는다. 그룹 안의 도형도 같은 순서로 들어간다.
 - 문단 번호는 덱 전체에 이어 매긴다 (``[p7]``). 노트 문단은 그 슬라이드 도형 뒤에 온다.
 - 날짜·바닥글·슬라이드 번호 자리표시자는 보여주지 않고 번호도 매기지 않는다.
 - 차트·SmartArt·그림처럼 고칠 글자가 없는 개체는 번호 없는 설명 줄로 보여준다.
+- 슬라이드를 추가·복제·지우면 관계(rels)·Content Types·구역 목록을 같이 고치고, 쓰지 않게 된 부분은 지운다.
 
 저장(``to_bytes``)은 고친 부분만 다시 쓰고 나머지 ZIP 항목은 원래 바이트 그대로 복사한다 (``ooxml``).
 오류 메시지는 에이전트(LLM)에게 도구 결과로 그대로 전달되므로 영어로 쓴다.
 """
 
+import posixpath
 import re
+import secrets
 from collections.abc import Hashable, Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -42,6 +45,34 @@ _MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 _CHART_URI = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 _DIAGRAM_URI = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
 _TABLE_URI = "http://schemas.openxmlformats.org/drawingml/2006/table"
+_P14 = "http://schemas.microsoft.com/office/powerpoint/2010/main"
+"""PowerPoint 2010 확장 네임스페이스 (구역 목록 ``p14:sectionLst``)."""
+_CONTENT_TYPES_PART = "[Content_Types].xml"
+_SLIDE_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.slide+xml"
+_NOTES_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"
+_MC_BRANCHES = (f"{{{_MC}}}Choice", f"{{{_MC}}}Fallback")
+
+_SHARED_KINDS = frozenset(
+    {
+        "slideLayout",
+        "slideMaster",
+        "notesMaster",
+        "theme",
+        "image",
+        "media",
+        "video",
+        "audio",
+        "hdphoto",
+        "slide",
+        "hyperlink",
+        "font",
+        "commentAuthors",
+    }
+)
+"""슬라이드를 복제할 때 새로 만들지 않고 같이 쓰는 관계 종류 (종류 주소의 마지막 조각).
+
+나머지(노트, 차트, SmartArt, 포함된 개체, 메모 등)는 그 안의 관계까지 따라가며 새 사본을 만든다 (설계 13 결정 4).
+"""
 
 _NOUN = "PowerPoint presentation"
 """오류 메시지에 쓰는 형식 이름."""
@@ -137,26 +168,39 @@ _Row = Paragraph | _Extra
 """보기 순서대로 늘어놓은 줄: 문단 또는 번호 없는 설명 줄."""
 
 
-class PptxDocument:
-    """읽을(2단계부터 고칠) PPTX 파일 하나. ``from_bytes`` 로 열고 ``to_bytes`` 로 저장한다."""
+@dataclass(frozen=True)
+class _State:
+    """수정 하나를 되돌리기 위해 기억하는 상태 (``PptxDocument._snapshot``)."""
 
-    def __init__(self, entries: ooxml.Entries, main: str, slides: list[Slide]) -> None:
+    roots: dict[str, bytes]
+    dirty: set[str]
+    blobs: dict[str, bytes]
+    removed: set[str]
+    slides: list[Slide]
+
+
+class PptxDocument:
+    """보고 고칠 PPTX 파일 하나. ``from_bytes`` 로 열고 ``to_bytes`` 로 저장한다."""
+
+    def __init__(self, entries: ooxml.Entries, main: str) -> None:
         """열린 패키지로 발표자료를 만든다. 직접 부르지 말고 ``from_bytes`` 를 쓴다.
 
         Args:
             entries: ZIP 항목과 (압축을 푼) 내용, 원래 순서대로.
             main: 본문(``presentation.xml``)의 ZIP 항목 이름.
-            slides: 화면 순서대로 본 슬라이드.
         """
         self._entries = entries
         self._data = {info.filename: data for info, data in entries}
         self._main = main
-        self._slides = slides
-        self._roots: dict[str, etree._Element] = {}
-        self._dirty: set[str] = set()
+        self._roots: dict[str, etree._Element] = {}  # 읽은 XML 부분 (새로 만든 부분 포함)
+        self._dirty: set[str] = set()  # 다시 쓸 XML 부분
+        self._blobs: dict[str, bytes] = {}  # 새로 만든 XML 이 아닌 부분 (복제한 엑셀 등)
+        self._removed: set[str] = set()  # 지운 원래 부분
+        self._slides: list[Slide] = []
         self._rows: list[_Row] | None = None
         self._original = b""
         self._marked_total = 0
+        self._start_ids: list[int] = []  # 호출을 시작할 때의 슬라이드 ID, 화면 순서대로
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "PptxDocument":
@@ -186,31 +230,30 @@ class PptxDocument:
             raise EditError(
                 "This file does not look like a PowerPoint presentation, so it cannot be edited."
             )
-        document = cls(entries, main, cls._read_slides(main, contents))
+        document = cls(entries, main)
+        document._slides = document._read_slides()
         document._original = data
         return document
 
-    @staticmethod
-    def _read_slides(main: str, contents: dict[str, bytes]) -> list[Slide]:
-        """슬라이드 목록(``sldIdLst``)을 화면 순서대로 읽는다."""
-        presentation = ooxml.parse_xml(contents[main], _NOUN)
+    def _read_slides(self) -> list[Slide]:
+        """슬라이드 목록(``sldIdLst``)을 화면 순서대로 읽는다 (지금 상태에서)."""
+        presentation = self._root(self._main)
         if presentation.tag != _p("presentation"):
             raise EditError(
                 "This file does not look like a PowerPoint presentation, so it cannot be edited."
             )
-        rels = ooxml.relationships(main, contents, _NOUN)
+        rels = self._relations(self._main)
         slides = []
         for sld_id in presentation.iterfind(f"{_p('sldIdLst')}/{_p('sldId')}"):
             kind, part = rels.get(sld_id.get(f"{{{_R}}}id", ""), ("", ""))
-            if kind != "slide" or part not in contents:
+            if kind != "slide" or not self._exists(part):
                 raise ooxml.damaged(_NOUN)
-            root = ooxml.parse_xml(contents[part], _NOUN)
+            root = self._root(part)
             layout, notes = "", None
-            for rel_kind, target in ooxml.relationships(part, contents, _NOUN).values():
-                if rel_kind == "slideLayout" and target in contents:
-                    c_sld = ooxml.parse_xml(contents[target], _NOUN).find(_p("cSld"))
-                    layout = c_sld.get("name", "") if c_sld is not None else ""
-                elif rel_kind == "notesSlide" and target in contents:
+            for rel_kind, target in self._relations(part).values():
+                if rel_kind == "slideLayout" and self._exists(target):
+                    layout = self._layout_name(target)
+                elif rel_kind == "notesSlide" and self._exists(target):
                     notes = target
             try:
                 number = int(sld_id.get("id", ""))
@@ -233,16 +276,44 @@ class PptxDocument:
         return [row for row in self._all_rows() if isinstance(row, Paragraph)]
 
     def properties(self) -> dict[str, str]:
-        """발표자료 정보: 슬라이드 수(``slides``)와 크기(``size``, 예: ``"16:9"``)."""
+        """발표자료 정보: 슬라이드 수(``slides``), 크기(``size``, 예: ``"16:9"``), 레이아웃 이름(``layouts``)."""
         result = {"slides": str(len(self._slides))}
         size = self._root(self._main).find(_p("sldSz"))
         if size is not None:
             try:
                 cx, cy = int(size.get("cx", "")), int(size.get("cy", ""))
+                result["size"] = _aspect(cx, cy)
             except ValueError:
-                return result
-            result["size"] = _aspect(cx, cy)
+                pass
+        if layouts := self.layouts():
+            result["layouts"] = ", ".join(layouts)
         return result
+
+    def layouts(self) -> list[str]:
+        """새 슬라이드(``add_slide``)에 쓸 수 있는 레이아웃 이름. 마스터·레이아웃 순서대로, 겹치지 않게."""
+        return list(dict.fromkeys(name for name, _ in self._layouts() if name))
+
+    def _layouts(self) -> list[tuple[str, str]]:
+        """``(레이아웃 이름, ZIP 항목 이름)``, 마스터의 레이아웃 목록(``sldLayoutIdLst``) 순서대로."""
+        presentation = self._root(self._main)
+        main_rels = self._relations(self._main)
+        result = []
+        for master_id in presentation.iterfind(f"{_p('sldMasterIdLst')}/{_p('sldMasterId')}"):
+            kind, master = main_rels.get(master_id.get(f"{{{_R}}}id", ""), ("", ""))
+            if kind != "slideMaster" or not self._exists(master):
+                continue
+            master_rels = self._relations(master)
+            for layout_id in self._root(master).iterfind(
+                f"{_p('sldLayoutIdLst')}/{_p('sldLayoutId')}"
+            ):
+                kind, layout = master_rels.get(layout_id.get(f"{{{_R}}}id", ""), ("", ""))
+                if kind == "slideLayout" and self._exists(layout):
+                    result.append((self._layout_name(layout), layout))
+        return result
+
+    def _layout_name(self, layout: str) -> str:
+        c_sld = self._root(layout).find(_p("cSld"))
+        return (c_sld.get("name", "") if c_sld is not None else "").strip()
 
     def _root(self, part: str) -> etree._Element:
         if part not in self._roots:
@@ -432,9 +503,11 @@ class PptxDocument:
     def apply_some(self, edits: Sequence[Edit]) -> tuple[list[Change], list[EditError]]:
         """수정을 순서대로 적용하고, 적용할 수 없는 수정은 그 수정만 되돌리고 건너뛴다.
 
-        수정 안의 문단 번호(``paragraph``)는 모두 **이 호출을 시작할 때의 번호**다. 앞 수정이 문단을 나누거나
-        지워도 뒤 수정의 ``p7`` 은 원래 p7 문단을 가리킨다. ``old_text`` 는 앞 수정을 적용한 글자에서 찾는다.
-        글자 상자의 글자가 크게 늘면 그 수정의 요약에 넘침 경고를 붙인다.
+        수정 안의 문단 번호(``paragraph``)와 슬라이드 번호(``slide``, ``move_slide`` 의 ``target``)는 모두
+        **이 호출을 시작할 때의 번호**다. 앞 수정이 문단을 나누거나 슬라이드를 지우고 옮겨도 뒤 수정의 ``p7``·
+        슬라이드 5 는 원래 것을 가리킨다 (설계 13 결정 1). 그래서 구조 수정과 글자 수정을 섞어도 주어진 순서대로
+        적용한다. ``old_text`` 는 앞 수정을 적용한 글자에서 찾는다. 이번 호출에서 새로 생긴 슬라이드(추가·복제)는
+        번호로 가리킬 수 없다. 글자 상자의 글자가 크게 늘면 그 수정의 요약에 넘침 경고를 붙인다.
 
         Args:
             edits: 적용할 수정 (1개 이상).
@@ -448,8 +521,9 @@ class PptxDocument:
         if not edits:
             raise EditError("No edits were given.")
         self._mark()
+        self._start_ids = [slide.id for slide in self._slides]
         baseline = self._body_sizes()
-        warned: set[tuple[str, str]] = set()
+        warned: set[str] = set()
         changes: list[Change] = []
         failures: list[EditError] = []
         try:
@@ -496,34 +570,50 @@ class PptxDocument:
         """
         return check_saved(self._original, saved)
 
-    def _snapshot(self) -> tuple[dict[str, bytes], set[str]]:
-        return {n: etree.tostring(r) for n, r in self._roots.items()}, set(self._dirty)
+    def _snapshot(self) -> _State:
+        return _State(
+            {n: etree.tostring(r) for n, r in self._roots.items()},
+            set(self._dirty),
+            dict(self._blobs),
+            set(self._removed),
+            list(self._slides),
+        )
 
-    def _restore(self, snapshot: tuple[dict[str, bytes], set[str]]) -> None:
-        roots, dirty = snapshot
-        self._roots = {n: ooxml.parse_xml(data, _NOUN) for n, data in roots.items()}
-        self._dirty = set(dirty)
+    def _restore(self, state: _State) -> None:
+        self._roots = {n: ooxml.parse_xml(data, _NOUN) for n, data in state.roots.items()}
+        self._dirty = set(state.dirty)
+        self._blobs = dict(state.blobs)
+        self._removed = set(state.removed)
+        self._slides = list(state.slides)
         self._rows = None
 
     def _mark(self) -> None:
-        """문단에 지금 번호를 임시 속성으로 단다. 앞 수정이 문단을 나누거나 지워도 원래 문단을 찾는다."""
+        """문단과 글자 상자에 지금 번호를 임시 속성으로 단다.
+
+        앞 수정이 문단을 나누거나 지우고 도형·슬라이드를 지워도 원래 문단과 글자 상자를 찾는다.
+        """
         self._unmark()
         paragraphs = self.paragraphs
+        bodies = 0
         for paragraph in paragraphs:
             paragraph.element.set(_MARK, str(paragraph.number))
+            body = paragraph.element.getparent()
+            if body is not None and body.get(_BODY) is None:
+                bodies += 1
+                body.set(_BODY, str(bodies))
         self._marked_total = len(paragraphs)
 
     def _unmark(self) -> None:
         for root in self._roots.values():
-            for element in root.iter(_a("p")):
-                if _MARK in element.attrib:
-                    del element.attrib[_MARK]
+            _strip_marks(root)
 
     def _changed(self, part: str) -> None:
         self._dirty.add(part)
         self._rows = None
 
     def _dispatch(self, index: int, edit: Edit) -> Change:
+        if edit.op in _SLIDE_HANDLERS:
+            return _SLIDE_HANDLERS[edit.op](self, index, edit)
         if edit.op == "replace":
             return self._replace(index, edit)
         if edit.op == "insert_paragraph":
@@ -568,8 +658,10 @@ class PptxDocument:
         return int(mark) if mark else paragraph.number
 
     def _where(self, paragraph: Paragraph) -> str:
-        """결과에 보여줄 위치 (예: ``"슬라이드 3 · 제목"``)."""
-        return f"슬라이드 {paragraph.slide} · {paragraph.location}"
+        """결과에 보여줄 위치 (예: ``"슬라이드 3 · 제목"``). 슬라이드 번호는 호출을 시작할 때의 번호다."""
+        number = self._start_number(self._slides[paragraph.slide - 1])
+        slide = f"슬라이드 {number}" if number else "새 슬라이드"
+        return f"{slide} · {paragraph.location}"
 
     # --- 글자 바꾸기 ------------------------------------------------------------------------------
 
@@ -840,20 +932,18 @@ class PptxDocument:
 
     # --- 넘침 경고 ---------------------------------------------------------------------------------
 
-    def _body_sizes(self) -> dict[tuple[str, str], int]:
-        """글자 상자(``txBody``)마다 글자 수. 열쇠는 ``(부분, XML 경로)``."""
-        sizes: dict[tuple[str, str], int] = {}
+    def _body_sizes(self) -> dict[str, int]:
+        """호출을 시작할 때 있던 글자 상자(``txBody``)마다 글자 수. 열쇠는 상자의 임시 번호(``_BODY``)."""
+        sizes: dict[str, int] = {}
         for paragraph in self.paragraphs:
             body = paragraph.element.getparent()
-            if body is None:
-                continue
-            key = (paragraph.part, body.getroottree().getpath(body))
+            key = body.get(_BODY) if body is not None else None
+            if key is None:
+                continue  # 이번 호출에서 새로 생긴 상자 (추가한 슬라이드)
             sizes[key] = sizes.get(key, 0) + len(paragraph.text)
         return sizes
 
-    def _overflow(
-        self, change: Change, baseline: dict[tuple[str, str], int], warned: set[tuple[str, str]]
-    ) -> Change:
+    def _overflow(self, change: Change, baseline: dict[str, int], warned: set[str]) -> Change:
         """글자 상자의 글자가 처음보다 크게 늘었으면 그 수정의 요약에 넘침 경고를 붙인다."""
         notes = []
         for key, size in self._body_sizes().items():
@@ -865,9 +955,7 @@ class PptxDocument:
                 first = next(
                     p
                     for p in self.paragraphs
-                    if p.part == key[0]
-                    and p.element.getparent() is not None
-                    and p.element.getparent().getroottree().getpath(p.element.getparent()) == key[1]
+                    if p.element.getparent() is not None and p.element.getparent().get(_BODY) == key
                 )
                 notes.append(
                     f"the text box of p{first.number} (slide {first.slide}) grew from {before} to "
@@ -879,6 +967,644 @@ class PptxDocument:
         note = "; ".join([change.note, *notes]) if change.note else "; ".join(notes)
         return replace(change, note=note)
 
+    # --- 패키지 부분 ------------------------------------------------------------------------------
+
+    def _exists(self, name: str) -> bool:
+        """지금 패키지에 있는 부분인지 (이번에 새로 만든 부분 포함, 지운 부분 제외)."""
+        if name in self._removed:
+            return False
+        return name in self._roots or name in self._blobs or name in self._data
+
+    def _parts(self) -> list[str]:
+        """지금 패키지에 있는 모든 부분 이름."""
+        names = [n for n in self._data if n not in self._removed]
+        names += [n for n in (*self._roots, *self._blobs) if n not in self._data]
+        return list(dict.fromkeys(names))
+
+    def _new_xml(self, name: str, root: etree._Element) -> None:
+        self._roots[name] = root
+        self._dirty.add(name)
+
+    def _new_name(self, like: str) -> str:
+        """``like`` 와 같은 폴더·모양의 새 부분 이름 (``slide7.xml`` → 가장 큰 번호 + 1).
+
+        지운 부분의 이름은 다시 쓰지 않는다 (원래 ZIP 항목과 겹치지 않게).
+        """
+        folder, base = posixpath.split(like)
+        stem, dot, ext = base.rpartition(".")
+        if not dot:
+            stem, ext = base, ""
+        prefix = re.sub(r"\d+$", "", stem)
+        suffix = f"{dot}{ext}"
+        pattern = re.compile(re.escape(prefix) + r"(\d+)" + re.escape(suffix))
+        taken = {*self._data, *self._roots, *self._blobs}
+        numbers = [
+            int(match.group(1))
+            for name in taken
+            if posixpath.dirname(name) == folder
+            and (match := pattern.fullmatch(posixpath.basename(name)))
+        ]
+        number = max(numbers, default=0) + 1
+        while (name := posixpath.join(folder, f"{prefix}{number}{suffix}")) in taken:
+            number += 1
+        return name
+
+    def _remove_part(self, name: str) -> None:
+        """부분과 그 관계 파일을 지우고 Content Types 의 Override 도 뺀다."""
+        for target in (name, ooxml.rels_name(name)):
+            self._roots.pop(target, None)
+            self._dirty.discard(target)
+            self._blobs.pop(target, None)
+            if target in self._data:
+                self._removed.add(target)
+        self._set_content_type(name, None)
+
+    def _rels_root(self, part: str, *, create: bool = False) -> etree._Element | None:
+        """부분의 관계 파일 XML. 없으면 ``create`` 일 때 새로 만들고, 아니면 ``None``."""
+        name = ooxml.rels_name(part)
+        if self._exists(name):
+            return self._root(name)
+        if not create:
+            return None
+        root = etree.Element(f"{{{ooxml.PKG_REL}}}Relationships", nsmap={None: ooxml.PKG_REL})
+        self._new_xml(name, root)
+        return root
+
+    def _relations(self, part: str) -> dict[str, tuple[str, str]]:
+        """부분의 관계 ``{rId: (종류, ZIP 항목 이름)}``, 지금 상태로 (``ooxml.relationships`` 와 같은 모양)."""
+        root = self._rels_root(part)
+        result: dict[str, tuple[str, str]] = {}
+        if root is None:
+            return result
+        for rel in root.iter(f"{{{ooxml.PKG_REL}}}Relationship"):
+            if rel.get("TargetMode") == "External":
+                continue
+            kind = rel.get("Type", "").removeprefix(ooxml.REL_BASE)
+            result[rel.get("Id", "")] = (kind, ooxml.resolve(part, rel.get("Target", "")))
+        return result
+
+    def _relate(self, part: str, kind: str, target: str) -> str:
+        """``part`` 에서 ``target`` 으로 가는 관계를 더하고 그 rId 를 돌려준다."""
+        root = self._rels_root(part, create=True)
+        assert root is not None
+        used = {rel.get("Id") for rel in root}
+        number = len(used) + 1
+        while f"rId{number}" in used:
+            number += 1
+        rel_id = f"rId{number}"
+        etree.SubElement(
+            root,
+            f"{{{ooxml.PKG_REL}}}Relationship",
+            {
+                "Id": rel_id,
+                "Type": kind if "://" in kind else ooxml.REL_BASE + kind,
+                "Target": _relative(part, target),
+            },
+        )
+        self._dirty.add(ooxml.rels_name(part))
+        return rel_id
+
+    def _unrelate(self, part: str, rel_id: str) -> None:
+        root = self._rels_root(part)
+        if root is None:
+            return
+        for rel in list(root):
+            if rel.get("Id") == rel_id:
+                root.remove(rel)
+                self._dirty.add(ooxml.rels_name(part))
+
+    def _content_type(self, name: str) -> str | None:
+        for override in self._root(_CONTENT_TYPES_PART).iter(f"{{{ooxml.CONTENT_TYPES}}}Override"):
+            if override.get("PartName") == f"/{name}":
+                return override.get("ContentType")
+        return None
+
+    def _set_content_type(self, name: str, value: str | None) -> None:
+        """부분의 Override 를 ``value`` 로 바꾸거나 넣는다. ``None`` 이면 뺀다."""
+        types = self._root(_CONTENT_TYPES_PART)
+        for override in list(types.iter(f"{{{ooxml.CONTENT_TYPES}}}Override")):
+            if override.get("PartName") == f"/{name}":
+                if value is None:
+                    types.remove(override)
+                else:
+                    override.set("ContentType", value)
+                self._dirty.add(_CONTENT_TYPES_PART)
+                return
+        if value is not None:
+            etree.SubElement(
+                types,
+                f"{{{ooxml.CONTENT_TYPES}}}Override",
+                {"PartName": f"/{name}", "ContentType": value},
+            )
+            self._dirty.add(_CONTENT_TYPES_PART)
+
+    def _copy_part(self, part: str, copies: dict[str, str]) -> str:
+        """부분을 그 관계까지 따라가며 복사하고 새 이름을 돌려준다.
+
+        ``_SHARED_KINDS`` 관계(레이아웃·그림 등)는 같은 대상을 가리키게 두고, 나머지는 대상도 복사한다.
+        ``copies`` (원래 이름 → 새 이름)에 있는 대상은 그 사본을 가리킨다. 노트가 원래 슬라이드 대신 복제본을
+        가리키는 것도 이것으로 한다. 사본은 원래 부분과 같은 폴더에 만들므로 같이 쓰는 대상의 상대 경로는 그대로다.
+        """
+        if part in copies:
+            return copies[part]
+        new = self._new_name(part)
+        copies[part] = new
+        if part.endswith(".xml"):
+            root = deepcopy(self._root(part))
+            _strip_marks(root)
+            self._new_xml(new, root)
+        else:
+            self._blobs[new] = self._blobs[part] if part in self._blobs else self._data[part]
+        if content_type := self._content_type(part):
+            self._set_content_type(new, content_type)
+        source = self._rels_root(part)
+        if source is not None:
+            rels = deepcopy(source)
+            for rel in rels:
+                if rel.get("TargetMode") == "External":
+                    continue
+                target = ooxml.resolve(part, rel.get("Target", ""))
+                kind = rel.get("Type", "").rsplit("/", 1)[-1]
+                if target in copies:
+                    rel.set("Target", _relative(new, copies[target]))
+                elif kind not in _SHARED_KINDS and self._exists(target):
+                    rel.set("Target", _relative(new, self._copy_part(target, copies)))
+            self._new_xml(ooxml.rels_name(new), rels)
+        return new
+
+    def _reachable(self) -> set[str]:
+        """패키지 관계(``_rels/.rels``)에서 관계를 따라 닿는 모든 부분."""
+        seen: set[str] = set()
+        stack = [target for _, target in self._relations("").values()]
+        while stack:
+            name = stack.pop()
+            if name in seen or not self._exists(name):
+                continue
+            seen.add(name)
+            stack.extend(target for _, target in self._relations(name).values())
+        return seen
+
+    def _collect(self, starts: Sequence[str]) -> list[str]:
+        """``starts`` 와 거기서 관계로 닿는 부분 중, 이제 어디서도 쓰지 않는 부분을 지운다.
+
+        Returns:
+            지운 부분 이름.
+        """
+        subtree: list[str] = []
+        stack = list(starts)
+        while stack:
+            name = stack.pop()
+            if name in subtree or not self._exists(name):
+                continue
+            subtree.append(name)
+            stack.extend(target for _, target in self._relations(name).values())
+        reachable = self._reachable()
+        removed = [name for name in subtree if name not in reachable]
+        for name in removed:
+            self._remove_part(name)
+        return removed
+
+    # --- 슬라이드 ----------------------------------------------------------------------------------
+
+    def _reload(self) -> None:
+        """슬라이드 목록을 다시 읽는다 (구조를 바꾼 뒤)."""
+        self._slides = self._read_slides()
+        self._rows = None
+
+    def _slide(self, index: int, number: int | None, name: str = "slide") -> Slide:
+        """수정의 슬라이드 번호가 가리키는 슬라이드. 번호는 호출을 시작할 때의 화면 번호다."""
+        total = len(self._start_ids)
+        if number is None:
+            raise EditError(
+                f"Edit {index}: {name} is required (a slide number from the view, such as 3).",
+                index,
+            )
+        if not 1 <= number <= total:
+            raise EditError(
+                f"Edit {index}: there is no slide {number} (the presentation has slides 1 to "
+                f"{total}).",
+                index,
+            )
+        wanted = self._start_ids[number - 1]
+        for slide in self._slides:
+            if slide.id == wanted:
+                return slide
+        raise EditError(
+            f"Edit {index}: slide {number} was deleted by an earlier edit in this call.", index
+        )
+
+    def _start_number(self, slide: Slide) -> int | None:
+        """호출을 시작할 때의 화면 번호. 이번 호출에서 새로 생긴 슬라이드면 ``None``."""
+        if not self._start_ids:
+            return slide.number
+        try:
+            return self._start_ids.index(slide.id) + 1
+        except ValueError:
+            return None
+
+    def _describe(self, slide: Slide) -> str:
+        """결과에 보여줄 슬라이드 (예: ``"slide 3 (id 260, '대여소 위치')"``)."""
+        number = self._start_number(slide)
+        rows = [p for p in self.paragraphs if p.part == slide.part and p.text.strip()]
+        titles = [p for p in rows if p.location == "제목"] or rows
+        title = f", {_snip(titles[0].text)!r}" if titles else ""
+        return f"{f'slide {number}' if number else 'a new slide'} (id {slide.id}{title})"
+
+    def _slide_list(self) -> etree._Element:
+        found = self._root(self._main).find(_p("sldIdLst"))
+        if found is None:
+            raise ooxml.damaged(_NOUN)
+        return found
+
+    def _sld_id(self, slide: Slide) -> etree._Element:
+        for element in self._slide_list():
+            if element.get("id") == str(slide.id):
+                return element
+        raise ooxml.damaged(_NOUN)
+
+    def _section_entry(self, slide_id: int) -> etree._Element | None:
+        """구역 목록(``p14:sectionLst``)에서 슬라이드의 자리. 구역이 없으면 ``None``."""
+        for entry in self._root(self._main).iter(f"{{{_P14}}}sldId"):
+            if entry.get("id") == str(slide_id):
+                return entry
+        return None
+
+    def _leave_section(self, slide_id: int) -> None:
+        entry = self._section_entry(slide_id)
+        if entry is not None and (parent := entry.getparent()) is not None:
+            parent.remove(entry)
+
+    def _join_section(self, slide_id: int, near: int | None, position: str) -> None:
+        """구역이 있으면 슬라이드를 ``near`` 슬라이드와 같은 구역의 앞/뒤에 넣는다 (없으면 마지막 구역 끝)."""
+        sections = self._root(self._main).find(f".//{{{_P14}}}sectionLst")
+        if sections is None:
+            return
+        entry = sections.makeelement(f"{{{_P14}}}sldId", {"id": str(slide_id)})
+        reference = self._section_entry(near) if near is not None else None
+        if reference is not None:
+            if position == "before":
+                reference.addprevious(entry)
+            else:
+                reference.addnext(entry)
+            return
+        lists = sections.findall(f"{{{_P14}}}section/{{{_P14}}}sldIdLst")
+        if lists:
+            lists[-1].append(entry)
+
+    def _register_slide(self, part: str, near: Slide | None, position: str) -> int:
+        """새 슬라이드 부분을 발표자료에 넣는다 (관계, Content Types, 슬라이드 목록, 구역).
+
+        Returns:
+            새 슬라이드 ID.
+        """
+        rel_id = self._relate(self._main, "slide", part)
+        self._set_content_type(part, _SLIDE_TYPE)
+        slide_list = self._slide_list()
+        # 이번 호출에서 지운 슬라이드의 ID 도 다시 쓰지 않는다 (뒤 수정이 그 번호를 가리키면 "지웠다" 고 알려야 한다).
+        ids = {int(x.get("id", "0")) for x in slide_list if x.get("id", "").isdigit()}
+        ids.update(self._start_ids)
+        new_id = max(ids, default=_MIN_SLIDE_ID - 1) + 1
+        if new_id > _MAX_SLIDE_ID:
+            new_id = next(i for i in range(_MIN_SLIDE_ID, _MAX_SLIDE_ID) if i not in ids)
+        element = slide_list.makeelement(_p("sldId"), {"id": str(new_id), f"{{{_R}}}id": rel_id})
+        if near is None:
+            slide_list.append(element)
+        elif position == "before":
+            self._sld_id(near).addprevious(element)
+        else:
+            self._sld_id(near).addnext(element)
+        self._join_section(new_id, near.id if near is not None else None, position)
+        self._dirty.add(self._main)
+        return new_id
+
+    def _slide_change(self, index: int, edit: Edit, number: int, note: str) -> Change:
+        self._reload()
+        return Change(index, number, 1, "", "", kind=edit.op, note=note)
+
+    def _hide_slide(self, index: int, edit: Edit) -> Change:
+        return self._set_hidden(index, edit, hidden=True)
+
+    def _show_slide(self, index: int, edit: Edit) -> Change:
+        return self._set_hidden(index, edit, hidden=False)
+
+    def _set_hidden(self, index: int, edit: Edit, *, hidden: bool) -> Change:
+        slide = self._slide(index, edit.slide)
+        label = self._describe(slide)
+        if slide.hidden == hidden:
+            state = "hidden" if hidden else "shown in the slide show"
+            return self._slide_change(
+                index, edit, edit.slide or 0, f"{label} was already {state}; nothing changed"
+            )
+        root = self._root(slide.part)
+        if hidden:
+            root.set("show", "0")
+            note = f"hid {label}: it stays in the file but the slide show skips it"
+        else:
+            root.attrib.pop("show", None)
+            note = f"showed {label} in the slide show again"
+        self._changed(slide.part)
+        return self._slide_change(index, edit, edit.slide or 0, note)
+
+    def _move_slide(self, index: int, edit: Edit) -> Change:
+        """슬라이드를 ``target`` 슬라이드 앞/뒤로 옮긴다 (슬라이드 목록과 구역 목록)."""
+        slide = self._slide(index, edit.slide)
+        position = _position(index, edit.position)
+        target = self._slide(index, _slide_number(index, edit.target), "target")
+        if target.id == slide.id:
+            raise EditError(
+                f"Edit {index}: target must be another slide (the slide to move next to).", index
+            )
+        element = self._sld_id(slide)
+        self._slide_list().remove(element)
+        reference = self._sld_id(target)
+        if position == "before":
+            reference.addprevious(element)
+        else:
+            reference.addnext(element)
+        if self._section_entry(slide.id) is not None:
+            self._leave_section(slide.id)
+            self._join_section(slide.id, target.id, position)
+        self._changed(self._main)
+        note = f"moved {self._describe(slide)} {position} {self._describe(target)}"
+        return self._slide_change(index, edit, edit.slide or 0, note)
+
+    def _delete_slide(self, index: int, edit: Edit) -> Change:
+        """슬라이드를 지우고, 그 슬라이드만 쓰던 부분(노트·차트·그림 등)도 지운다 (설계 13 §4)."""
+        slide = self._slide(index, edit.slide)
+        if len(self._slides) == 1:
+            raise EditError(
+                f"Edit {index}: slide {edit.slide} is the only slide left, and a presentation "
+                "must keep at least one slide.",
+                index,
+            )
+        label = self._describe(slide)
+        presentation = self._root(self._main)
+        element = self._sld_id(slide)
+        rel_id = element.get(f"{{{_R}}}id", "")
+        self._slide_list().remove(element)
+        self._leave_section(slide.id)
+        shows = presentation.find(_p("custShowLst"))
+        if shows is not None:  # 재구성 쇼는 presentation.xml 의 관계로 슬라이드를 가리킨다
+            for show in list(shows):
+                for entry in show.iterfind(f"{_p('sldLst')}/{_p('sld')}"):
+                    if (
+                        entry.get(f"{{{_R}}}id") == rel_id
+                        and (parent := entry.getparent()) is not None
+                    ):
+                        parent.remove(entry)
+                if show.find(f"{_p('sldLst')}/{_p('sld')}") is None:
+                    shows.remove(show)
+            if len(shows) == 0:
+                presentation.remove(shows)
+        self._unrelate(self._main, rel_id)
+        self._changed(self._main)
+        links = self._drop_links(slide.part)
+        removed = [n for n in self._collect([slide.part]) if n != slide.part]
+        notes = [f"deleted {label}"]
+        if removed:
+            names = ", ".join(posixpath.basename(n) for n in removed)
+            notes.append(f"also removed the parts only it used ({names})")
+        if links:
+            notes.append(
+                f"removed {links} link{'s' if links > 1 else ''} to it from other slides "
+                "(the linked text stays)"
+            )
+        return self._slide_change(index, edit, edit.slide or 0, "; ".join(notes))
+
+    def _drop_links(self, slide_part: str) -> int:
+        """다른 부분의 "이 슬라이드로 이동" 링크를 뗀다 (글자는 남긴다).
+
+        Returns:
+            뗀 링크 수.
+        """
+        own = {t for k, t in self._relations(slide_part).values() if k == "notesSlide"}
+        count = 0
+        for part in self._parts():
+            if not part.endswith(".xml") or part == slide_part or part in own:
+                continue
+            if not self._exists(ooxml.rels_name(part)):
+                continue
+            ids = [
+                rel_id
+                for rel_id, (kind, target) in self._relations(part).items()
+                if kind == "slide" and target == slide_part
+            ]
+            if not ids:
+                continue
+            for element in list(self._root(part).iter(*_LINK_TAGS)):
+                if (
+                    element.get(f"{{{_R}}}id") in ids
+                    and (parent := element.getparent()) is not None
+                ):
+                    parent.remove(element)
+                    count += 1
+            for rel_id in ids:
+                self._unrelate(part, rel_id)
+            self._changed(part)
+        return count
+
+    def _duplicate_slide(self, index: int, edit: Edit) -> Change:
+        """슬라이드를 바로 뒤에 복제한다. 노트·차트·SmartArt 는 새 사본, 그림·레이아웃은 같이 쓴다."""
+        slide = self._slide(index, edit.slide)
+        label = self._describe(slide)
+        copies: dict[str, str] = {}
+        part = self._copy_part(slide.part, copies)
+        for creation in self._root(part).iter(f"{{{_P14}}}creationId"):
+            creation.set("val", str(secrets.randbelow(2**31 - 1) + 1))
+        new_id = self._register_slide(part, slide, "after")
+        note = f"duplicated {label} as a new slide right after it (id {new_id})"
+        extra = [posixpath.basename(new) for old, new in copies.items() if old != slide.part]
+        if extra:
+            note += f"; also copied its {', '.join(extra)}"
+        return self._slide_change(index, edit, edit.slide or 0, note)
+
+    def _add_slide(self, index: int, edit: Edit) -> Change:
+        """레이아웃으로 새 슬라이드를 만든다. ``new_text`` 의 첫 줄은 제목, 나머지 줄은 본문 문단이다."""
+        layouts = self._layouts()
+        names = ", ".join(self.layouts())
+        wanted = (edit.layout or "").strip()
+        if not wanted:
+            raise EditError(f"Edit {index}: layout is required. Use one of: {names}.", index)
+        layout = next((p for n, p in layouts if n.casefold() == wanted.casefold()), None)
+        if layout is None:
+            raise EditError(
+                f"Edit {index}: there is no layout named {wanted!r}. Use one of: {names}.", index
+            )
+        near = self._slide(index, edit.slide) if edit.slide is not None else None
+        position = _position(index, edit.position)
+        lines = _outline(edit.new_text)
+        for _, line in lines:
+            _check_new_text(index, line)
+        root = _slide_from_layout(self._root(layout))
+        filled = _fill_new_slide(index, root, lines, wanted)
+        folder = posixpath.dirname(self._slides[0].part) if self._slides else "ppt/slides"
+        part = self._new_name(posixpath.join(folder, "slide1.xml"))
+        self._new_xml(part, root)
+        self._relate(part, "slideLayout", layout)
+        new_id = self._register_slide(part, near, position)
+        where = f"{position} {self._describe(near)}" if near is not None else "at the end"
+        note = f'added a new slide (id {new_id}, layout "{self._layout_name(layout)}") {where}'
+        if filled:
+            note += f": {filled}"
+        return self._slide_change(index, edit, edit.slide or len(self._start_ids) + 1, note)
+
+    def _set_notes(self, index: int, edit: Edit) -> Change:
+        """슬라이드 노트 전체를 ``new_text`` 로 바꾼다 (줄마다 문단). 노트가 없으면 만든다."""
+        slide = self._slide(index, edit.slide)
+        text = re.sub(r"\n{2,}", "\n", edit.new_text.replace("\r\n", "\n")).strip("\n")
+        _check_new_text(index, text)
+        lines = text.split("\n") if text.strip() else []
+        created = slide.notes is None
+        notes = self._create_notes(index, slide) if slide.notes is None else slide.notes
+        body = _notes_body(self._root(notes))
+        if body is None:
+            raise EditError(
+                f"Edit {index}: the speaker notes of slide {edit.slide} have no notes text box, "
+                "so they cannot be written.",
+                index,
+            )
+        template = body.find(_a("p"))
+        if template is None:
+            template = body.makeelement(_a("p"))
+        old = [p for p in body.findall(_a("p"))]
+        before = "\n".join(_text(p) for p in old if _text(p).strip())
+        for line in lines or [""]:
+            body.append(_paragraph_like(template, line))
+        for paragraph in old:
+            body.remove(paragraph)
+        self._changed(notes)
+        label = self._describe(slide)
+        if not lines:
+            note = f"cleared the speaker notes of {label}"
+        else:
+            verb = (
+                "wrote new speaker notes for"
+                if created or not before
+                else "replaced the speaker notes of"
+            )
+            count = f"{len(lines)} paragraph{'s' if len(lines) > 1 else ''}"
+            note = f"{verb} {label} ({count}): {_snip(' / '.join(lines))!r}"
+        self._reload()
+        return Change(
+            index, edit.slide or 0, 1, _snip(before), _snip(text), kind=edit.op, note=note
+        )
+
+    def _create_notes(self, index: int, slide: Slide) -> str:
+        """노트 마스터를 따라 빈 노트 슬라이드를 만들어 슬라이드에 잇는다."""
+        master = next(
+            (t for k, t in self._relations(self._main).values() if k == "notesMaster"), None
+        )
+        if master is None or not self._exists(master):
+            raise EditError(
+                f"Edit {index}: this presentation has no notes master, so speaker notes cannot "
+                "be added to a slide that has none.",
+                index,
+            )
+        part = self._new_name("ppt/notesSlides/notesSlide1.xml")
+        self._new_xml(part, _notes_from_master(self._root(master)))
+        self._relate(part, "notesMaster", master)
+        self._relate(part, "slide", slide.part)
+        self._relate(slide.part, "notesSlide", part)
+        self._set_content_type(part, _NOTES_TYPE)
+        return part
+
+    def _delete_shape(self, index: int, edit: Edit) -> Change:
+        """도형(글자 상자·그림·표·차트 등)을 지운다. 자리표시자와 애니메이션이 걸린 도형은 거절한다."""
+        if edit.paragraph:
+            paragraph = self._paragraph(index, edit.paragraph)
+            slide = self._slides[paragraph.slide - 1]
+            if paragraph.part != slide.part:
+                raise EditError(
+                    f"Edit {index}: paragraph {edit.paragraph} is in the speaker notes. To change "
+                    "the notes, use op set_notes (an empty new_text clears them).",
+                    index,
+                )
+            shape = _owning_shape(paragraph.element)
+        else:
+            slide = self._slide(index, edit.slide)
+            shape = self._shape_named(index, slide, edit)
+        name = _name(shape)
+        if shape.find(f"*/{_p('nvPr')}/{_p('ph')}") is not None:
+            raise EditError(
+                f"Edit {index}: {name!r} is a layout placeholder, which cannot be deleted. To "
+                "empty it, delete its paragraphs (op delete_paragraph) instead.",
+                index,
+            )
+        root = self._root(slide.part)
+        ids = {c.get("id") for c in shape.iter(_p("cNvPr"))}
+        timing = root.find(_p("timing"))
+        if timing is not None and any(e.get("spid") in ids for e in timing.iter() if e.get("spid")):
+            raise EditError(
+                f"Edit {index}: {name!r} has an animation, so it cannot be deleted here. Ask the "
+                "user to delete it in PowerPoint.",
+                index,
+            )
+        parent = shape.getparent()
+        removing = shape
+        if parent is not None and parent.tag in _MC_BRANCHES and parent.getparent() is not None:
+            removing = parent.getparent()  # mc:AlternateContent 통째로
+        rel_ids = _rel_ids(removing)
+        holder = removing.getparent()
+        assert holder is not None
+        holder.remove(removing)
+        relations = self._relations(slide.part)
+        # SmartArt 의 그림 부분(diagramDrawing)은 슬라이드가 아니라 데이터 부분이 슬라이드의 rId 로 가리킨다.
+        for rel_id in list(rel_ids):
+            kind, target = relations.get(rel_id, ("", ""))
+            if kind == "diagramData" and self._exists(target):
+                for element in self._root(target).iter():
+                    if isinstance(element.tag, str) and element.get("relId"):
+                        rel_ids.add(element.get("relId", ""))
+        rel_ids -= _rel_ids(root)
+        targets = [relations[r][1] for r in rel_ids if r in relations]
+        for rel_id in rel_ids:
+            self._unrelate(slide.part, rel_id)
+        self._changed(slide.part)
+        removed = self._collect(targets)
+        note = f"deleted {_shape_noun(shape)} {name!r} from {self._describe(slide)}"
+        if removed:
+            note += f"; also removed {', '.join(posixpath.basename(n) for n in removed)}"
+        number = self._start_number(slide) or 0
+        return self._slide_change(index, edit, number, note)
+
+    def _shape_named(self, index: int, slide: Slide, edit: Edit) -> etree._Element:
+        """슬라이드에서 ``target`` 이름의 도형 하나."""
+        wanted = (edit.target or "").strip()
+        if not wanted:
+            raise EditError(
+                f"Edit {index}: set paragraph (a paragraph inside the shape), or slide and "
+                "target (the shape name shown in the view).",
+                index,
+            )
+        tree = self._root(slide.part).find(f"{_p('cSld')}/{_p('spTree')}")
+        shapes = [
+            e
+            for e in (tree.iter(*_SHAPE_TAGS) if tree is not None else [])
+            if (_c_nv_pr(e).get("name") or "").strip() == wanted
+        ]
+        if len(shapes) > 1:
+            raise EditError(
+                f"Edit {index}: {len(shapes)} shapes on slide {edit.slide} are named {wanted!r}. "
+                "Set paragraph to a paragraph inside the one to delete instead.",
+                index,
+            )
+        if not shapes:
+            names = sorted(
+                {
+                    n
+                    for e in (tree.iter(*_SHAPE_TAGS) if tree is not None else [])
+                    if (n := (_c_nv_pr(e).get("name") or "").strip())
+                    and e.find(f"*/{_p('nvPr')}/{_p('ph')}") is None
+                }
+            )
+            shown = ", ".join(repr(n) for n in names[:20]) or "none"
+            raise EditError(
+                f"Edit {index}: slide {edit.slide} has no shape named {wanted!r}. Shapes that "
+                f"can be deleted there: {shown}.",
+                index,
+            )
+        return shapes[0]
+
     # --- 저장 ------------------------------------------------------------------------------------
 
     def to_bytes(self) -> bytes:
@@ -889,10 +1615,31 @@ class PptxDocument:
         Returns:
             저장할 PPTX 파일 내용.
         """
-        changed = {
-            name: ooxml.serialize(self._roots[name], self._data[name]) for name in self._dirty
-        }
-        return ooxml.write_entries(self._entries, changed=changed)
+        changed: dict[str, bytes] = {}
+        added: list[tuple[str, bytes]] = []
+        for name in sorted(self._dirty):
+            data = ooxml.serialize(self._roots[name], self._data.get(name, ooxml.NEW_DECLARATION))
+            if name in self._data:
+                changed[name] = data
+            else:
+                added.append((name, data))
+        added.extend(self._blobs.items())
+        return ooxml.write_entries(
+            self._entries, changed=changed, removed=self._removed, added=added
+        )
+
+
+_SLIDE_HANDLERS = {
+    "add_slide": PptxDocument._add_slide,
+    "duplicate_slide": PptxDocument._duplicate_slide,
+    "delete_slide": PptxDocument._delete_slide,
+    "move_slide": PptxDocument._move_slide,
+    "hide_slide": PptxDocument._hide_slide,
+    "show_slide": PptxDocument._show_slide,
+    "set_notes": PptxDocument._set_notes,
+    "delete_shape": PptxDocument._delete_shape,
+}
+"""슬라이드 구조 수정 종류 → 처리 메서드 (설계 13 §3)."""
 
 
 class _Walker:
@@ -1116,6 +1863,7 @@ def presentation_problems(contents: dict[str, bytes]) -> set[str]:
     - 슬라이드마다 도형 ID(``p:cNvPr/@id``)가 겹치지 않는지.
     - 슬라이드 → 레이아웃 → 마스터 연결이 있는지.
     - 노트와 슬라이드가 서로를 가리키는지.
+    - 구역이 있으면, 구역 목록의 슬라이드 ID 가 모두 슬라이드 목록에 있고 모든 슬라이드가 한 구역에 있는지.
 
     Args:
         contents: ZIP 항목 이름 → 내용.
@@ -1192,6 +1940,19 @@ def presentation_problems(contents: dict[str, bytes]) -> set[str]:
         back = [t for k, t in rels(notes).values() if k == "slide"]
         if back != owners[:1]:
             problems.add(f"{notes} does not point back to {owners[0]}")
+
+    sections = presentation.find(f".//{{{_P14}}}sectionLst")
+    if sections is not None:
+        in_sections = [e.get("id", "") for e in sections.iter(f"{{{_P14}}}sldId")]
+        listed_ids = {str(i) for i in ids}
+        for value in sorted(set(in_sections) - listed_ids):
+            problems.add(f"the section list has slide id {value}, which is not in the slide list")
+        repeated = sorted({i for i in in_sections if in_sections.count(i) > 1})
+        if repeated:
+            problems.add(f"slide ids are repeated in the section list: {repeated}")
+        missing = sorted(listed_ids - set(in_sections), key=int)
+        if missing:
+            problems.add(f"slides {missing} are not in any section")
     return problems
 
 
@@ -1217,7 +1978,21 @@ def check_saved(original: bytes, saved: bytes) -> list[str]:
 
 # --- 글자 수정 도우미 ------------------------------------------------------------------------------
 
-PPTX_OPS = ("replace", "insert_paragraph", "delete_paragraph", "merge", "set_style")
+PPTX_OPS = (
+    "replace",
+    "insert_paragraph",
+    "delete_paragraph",
+    "merge",
+    "set_style",
+    "add_slide",
+    "duplicate_slide",
+    "delete_slide",
+    "move_slide",
+    "hide_slide",
+    "show_slide",
+    "set_notes",
+    "delete_shape",
+)
 """PowerPoint 에서 지금 할 수 있는 수정 종류."""
 
 KOREAN_LANG = True
@@ -1228,6 +2003,8 @@ PowerPoint 는 맞춤법 검사 언어와 (테마에 따라) 한글 글꼴을 ``
 
 _MARK = "okdoit-paragraph"
 """수정하는 동안 문단(``a:p``)에 다는 호출 시작 때의 번호. 저장 전에 뗀다."""
+_BODY = "okdoit-body"
+"""수정하는 동안 글자 상자(``txBody``)에 다는 호출 시작 때의 번호 (넘침 경고에 쓴다). 저장 전에 뗀다."""
 _SPLIT = "okdoit-split"
 """문단을 나눌 자리에 잠깐 넣는 ``a:br`` 의 표시 속성. 바꾸기를 마친 뒤 그 자리에서 문단을 나눈다."""
 
@@ -1620,3 +2397,258 @@ def _set_lvl(paragraph: etree._Element, level: int) -> None:
 
 def _snip(text: str) -> str:
     return _shorten(text, 60)
+
+
+# --- 슬라이드 구조 도우미 ---------------------------------------------------------------------------
+
+_SHAPE_TAGS = (_p("sp"), _p("pic"), _p("graphicFrame"), _p("grpSp"), _p("cxnSp"))
+"""지울 수 있는 도형 요소."""
+
+_SLIDE_REF = re.compile(r"\s*(?:slide|슬라이드)?\s*(\d+)\s*(?:번)?\s*", re.IGNORECASE)
+_OUTLINE_LINE = re.compile(r"^([ \t]*)(?:[-•*][ \t]+)?(.*)$")
+
+
+def _strip_marks(root: etree._Element) -> None:
+    """수정하는 동안 단 임시 속성(문단·글자 상자 번호)을 뗀다."""
+    for element in root.iter():
+        if isinstance(element.tag, str):
+            element.attrib.pop(_MARK, None)
+            element.attrib.pop(_BODY, None)
+
+
+def _relative(source: str, target: str) -> str:
+    """``source`` 부분의 관계에 쓸 ``target`` 의 상대 경로 (예: ``../slideLayouts/slideLayout2.xml``)."""
+    return posixpath.relpath(target, posixpath.dirname(source) or ".")
+
+
+def _position(index: int, position: str) -> str:
+    if position not in ("before", "after"):
+        raise EditError(f'Edit {index}: position must be "before" or "after".', index)
+    return position
+
+
+def _slide_number(index: int, value: str | None) -> int:
+    """``target`` 의 슬라이드 번호 (``"3"``, ``"slide 3"``, ``"슬라이드 3"``)."""
+    match = _SLIDE_REF.fullmatch(value or "")
+    if not match:
+        raise EditError(
+            f'Edit {index}: target must be the number of the slide to move next to, such as "3".',
+            index,
+        )
+    return int(match.group(1))
+
+
+def _outline(text: str) -> list[tuple[int, str]]:
+    """``add_slide`` 의 ``new_text`` 를 ``(글머리 수준, 글자)`` 줄들로. 빈 줄은 뺀다.
+
+    줄 앞의 ``- `` 는 떼고, 그 앞의 띄어쓰기 두 칸마다 수준을 하나 내린다 (``"  - 가"`` → 수준 2).
+    """
+    lines = []
+    for raw in text.replace("\r\n", "\n").split("\n"):
+        if not raw.strip():
+            continue
+        match = _OUTLINE_LINE.match(raw)
+        assert match is not None
+        indent = len(match.group(1).expandtabs(2))
+        lines.append((min(indent // 2, 8), match.group(2).rstrip()))
+    return lines
+
+
+def _empty_tree(root: etree._Element) -> etree._Element:
+    """빈 도형 묶음(``p:cSld/p:spTree``)을 ``root`` 에 만들어 돌려준다."""
+    tree = etree.SubElement(etree.SubElement(root, _p("cSld")), _p("spTree"))
+    group = etree.SubElement(tree, _p("nvGrpSpPr"))
+    etree.SubElement(group, _p("cNvPr"), {"id": "1", "name": ""})
+    etree.SubElement(group, _p("cNvGrpSpPr"))
+    etree.SubElement(group, _p("nvPr"))
+    xfrm = etree.SubElement(etree.SubElement(tree, _p("grpSpPr")), _a("xfrm"))
+    etree.SubElement(xfrm, _a("off"), {"x": "0", "y": "0"})
+    etree.SubElement(xfrm, _a("ext"), {"cx": "0", "cy": "0"})
+    etree.SubElement(xfrm, _a("chOff"), {"x": "0", "y": "0"})
+    etree.SubElement(xfrm, _a("chExt"), {"cx": "0", "cy": "0"})
+    return tree
+
+
+def _placeholder(
+    tree: etree._Element, shape_id: int, name: str, ph: etree._Element, *, locks: dict[str, str]
+) -> etree._Element:
+    """빈 자리표시자 도형을 ``tree`` 끝에 넣는다. 위치·크기·글꼴은 레이아웃(마스터)에서 물려받는다."""
+    shape = etree.SubElement(tree, _p("sp"))
+    nv = etree.SubElement(shape, _p("nvSpPr"))
+    etree.SubElement(nv, _p("cNvPr"), {"id": str(shape_id), "name": name})
+    etree.SubElement(etree.SubElement(nv, _p("cNvSpPr")), _a("spLocks"), locks)
+    attributes = {k: v for k, v in ph.attrib.items() if k != "hasCustomPrompt"}
+    etree.SubElement(etree.SubElement(nv, _p("nvPr")), _p("ph"), attributes)
+    etree.SubElement(shape, _p("spPr"))
+    return shape
+
+
+def _empty_body(shape: etree._Element) -> None:
+    body = etree.SubElement(shape, _p("txBody"))
+    etree.SubElement(body, _a("bodyPr"))
+    etree.SubElement(body, _a("lstStyle"))
+    end = etree.SubElement(etree.SubElement(body, _a("p")), _a("endParaRPr"))
+    if KOREAN_LANG:
+        end.attrib.update({"lang": "ko-KR", "altLang": "en-US"})
+
+
+def _slide_from_layout(layout: etree._Element) -> etree._Element:
+    """레이아웃의 자리표시자(날짜·바닥글·번호 제외)를 빈 채로 가진 새 슬라이드 XML.
+
+    PowerPoint 의 "새 슬라이드" 와 같다 (설계 13 §2.2).
+    """
+    root = etree.Element(_p("sld"), nsmap={"a": A, "r": _R, "p": P})
+    tree = _empty_tree(root)
+    shape_id = 1
+    layout_tree = layout.find(f"{_p('cSld')}/{_p('spTree')}")
+    for shape in layout_tree if layout_tree is not None else []:
+        ph = shape.find(f"{_p('nvSpPr')}/{_p('nvPr')}/{_p('ph')}")
+        if shape.tag != _p("sp") or ph is None or ph.get("type") in _HIDDEN_PLACEHOLDERS:
+            continue
+        shape_id += 1
+        name = (_c_nv_pr(shape).get("name") or "").strip() or f"Placeholder {shape_id - 1}"
+        new = _placeholder(tree, shape_id, name, ph, locks={"noGrp": "1"})
+        _empty_body(new)
+    etree.SubElement(etree.SubElement(root, _p("clrMapOvr")), _a("masterClrMapping"))
+    return root
+
+
+_TITLE_TYPES = ("title", "ctrTitle")
+_BODY_TYPES = ("body", "obj", "subTitle")
+
+
+def _fill_new_slide(
+    index: int, root: etree._Element, lines: list[tuple[int, str]], layout: str
+) -> str:
+    """새 슬라이드의 제목(첫 줄)과 본문(나머지 줄)을 채운다.
+
+    Returns:
+        결과에 보여줄 요약 (예: ``"'질문' + 2 paragraphs"``). 채운 것이 없으면 빈 글자.
+
+    Raises:
+        EditError: 줄을 넣을 자리표시자가 레이아웃에 없을 때.
+    """
+    if not lines:
+        return ""
+    title = body = None
+    for shape in root.iter(_p("sp")):
+        kind = shape.find(f"{_p('nvSpPr')}/{_p('nvPr')}/{_p('ph')}")
+        kind_name = kind.get("type", "body") if kind is not None else ""
+        if title is None and kind_name in _TITLE_TYPES:
+            title = shape.find(_p("txBody"))
+        elif body is None and kind_name in _BODY_TYPES:
+            body = shape.find(_p("txBody"))
+    rest = lines[1:] if title is not None else lines
+    if rest and body is None:
+        what = "lines after the title" if title is not None else "text"
+        raise EditError(
+            f"Edit {index}: layout {layout!r} has no body text placeholder for the {what}. "
+            "Choose a layout with a body (such as one with Content or Text in its name), or "
+            "give only a title.",
+            index,
+        )
+    summary = []
+    if title is not None:
+        _write_lines(title, lines[:1])
+        summary.append(repr(_snip(lines[0][1])))
+    if rest and body is not None:
+        _write_lines(body, rest)
+        summary.append(f"{len(rest)} paragraph{'s' if len(rest) > 1 else ''}")
+    return " + ".join(summary)
+
+
+def _write_lines(body: etree._Element, lines: list[tuple[int, str]]) -> None:
+    """빈 글자 상자의 문단을 ``lines`` 로 바꾼다 (줄마다 문단, 수준은 ``a:pPr/@lvl``)."""
+    template = body.find(_a("p"))
+    if template is None:
+        template = body.makeelement(_a("p"))
+    for paragraph in body.findall(_a("p")):
+        body.remove(paragraph)
+    for level, line in lines:
+        new = _paragraph_like(template, line)
+        _set_lvl(new, level)
+        body.append(new)
+
+
+def _paragraph_like(template: etree._Element, line: str) -> etree._Element:
+    """``template`` 문단의 문단·글자 서식을 따른 새 문단. ``line`` 이 비면 빈 문단."""
+    new = template.makeelement(_a("p"))
+    props = template.find(_a("pPr"))
+    if props is not None:
+        new.append(deepcopy(props))
+    if line:
+        run = etree.SubElement(new, _a("r"))
+        run.append(_props_like(template))
+        _write_run(run, _text_tokens(line, _needs_korean(run, line)))
+    end = template.find(_a("endParaRPr"))
+    if end is not None:
+        new.append(deepcopy(end))
+    return new
+
+
+def _notes_from_master(master: etree._Element) -> etree._Element:
+    """노트 마스터의 슬라이드 그림·노트 자리표시자를 가진 빈 노트 슬라이드 XML."""
+    root = etree.Element(_p("notes"), nsmap={"a": A, "r": _R, "p": P})
+    tree = _empty_tree(root)
+    found = {
+        ph.get("type"): ph for ph in master.iter(_p("ph")) if ph.get("type") in ("sldImg", "body")
+    }
+    image = found.get("sldImg", etree.Element(_p("ph"), {"type": "sldImg"}))
+    body = found.get("body", etree.Element(_p("ph"), {"type": "body", "idx": "1"}))
+    _placeholder(
+        tree,
+        2,
+        "Slide Image Placeholder 1",
+        image,
+        locks={"noGrp": "1", "noRot": "1", "noChangeAspect": "1"},
+    )
+    _empty_body(_placeholder(tree, 3, "Notes Placeholder 2", body, locks={"noGrp": "1"}))
+    etree.SubElement(etree.SubElement(root, _p("clrMapOvr")), _a("masterClrMapping"))
+    return root
+
+
+def _notes_body(root: etree._Element) -> etree._Element | None:
+    """노트 슬라이드에서 노트 글자 상자(본문 자리표시자의 ``p:txBody``)."""
+    for shape in root.iter(_p("sp")):
+        ph = shape.find(f"{_p('nvSpPr')}/{_p('nvPr')}/{_p('ph')}")
+        if ph is not None and ph.get("type") == _NOTES_BODY:
+            return shape.find(_p("txBody"))
+    return None
+
+
+def _owning_shape(element: etree._Element) -> etree._Element:
+    """요소를 품은 도형 (도형 묶음 ``spTree``·``grpSp`` 의 바로 아래 요소)."""
+    node = element
+    while (parent := node.getparent()) is not None and parent.tag not in (
+        _p("spTree"),
+        _p("grpSp"),
+        *_MC_BRANCHES,
+    ):
+        node = parent
+    return node
+
+
+def _rel_ids(element: etree._Element) -> set[str]:
+    """요소 안에서 관계 ID 로 쓰는 값 (``r:id``·``r:embed``·``r:link`` 등)."""
+    prefix = f"{{{_R}}}"
+    return {
+        value
+        for node in element.iter()
+        if isinstance(node.tag, str)
+        for key, value in node.attrib.items()
+        if key.startswith(prefix)
+    }
+
+
+def _shape_noun(shape: etree._Element) -> str:
+    if shape.tag == _p("pic"):
+        return "picture"
+    if shape.tag == _p("grpSp"):
+        return "group"
+    if shape.tag == _p("graphicFrame"):
+        data = shape.find(f"{_a('graphic')}/{_a('graphicData')}")
+        uri = data.get("uri", "") if data is not None else ""
+        return {_TABLE_URI: "table", _CHART_URI: "chart", _DIAGRAM_URI: "SmartArt"}.get(
+            uri, "object"
+        )
+    return "shape"

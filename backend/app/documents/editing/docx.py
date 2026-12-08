@@ -31,6 +31,7 @@ from app.documents.editing import docx_objects as obj
 from app.documents.editing.docx_objects import ImageData
 from app.documents.editing.text import (
     EDIT_OPS,
+    SLIDE_OPS,
     SNIPPET_CHARS,
     Change,
     Edit,
@@ -1720,6 +1721,10 @@ class DocxDocument:
             return self._insert_toc(index, edit)
         if edit.op == "set_properties":
             return self._set_properties(index, edit)
+        if edit.op in SLIDE_OPS:
+            raise EditError(
+                f"Edit {index}: op {edit.op!r} only works for PowerPoint presentations.", index
+            )
         raise EditError(
             f"Edit {index}: unknown op {edit.op!r}. Use one of: {', '.join(sorted(EDIT_OPS))}.",
             index,

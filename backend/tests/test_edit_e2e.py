@@ -410,3 +410,44 @@ async def test_pptx_view_then_edit(monkeypatch):
     revised = PptxDocument.from_bytes(storage.objects[doc.storage_key])
     assert "[p16] (제목) 주중과 주말 비교" in revised.view(16, 1).text
     assert storage.objects[source.storage_key] == PPTX
+
+
+async def test_pptx_view_layouts_then_add_and_duplicate_slides(monkeypatch):
+    source = source_doc(
+        kind="pptx",
+        filename="deck-ko.pptx",
+        mime_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    )
+    session, storage = install_tools(monkeypatch, document_tools, source, PPTX)
+
+    def schedule(*args):
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(None)
+        session.later.append("ready")
+        return future
+
+    monkeypatch.setattr(editing.documents, "schedule_parse", schedule)
+
+    events, _ = await run(
+        monkeypatch, request("view_document_for_edit", {"document_id": str(source.id)})
+    )
+    viewed = next(e for e in events if isinstance(e, ToolFinished))
+    assert "레이아웃: Title Slide, Title and Content," in viewed.output
+
+    args = {
+        "document_id": str(source.id),
+        "edits": [
+            {"op": "duplicate_slide", "slide": 7},
+            {"op": "add_slide", "layout": "Title Only", "new_text": "감사합니다"},
+            {"op": "set_notes", "slide": 1, "new_text": "인사만 짧게."},
+        ],
+    }
+    events, _ = await run(monkeypatch, request("edit_document", args))
+    finished = next(e for e in events if isinstance(e, ToolFinished))
+    assert finished.status == "done"
+    (doc,) = session.added
+    revised = PptxDocument.from_bytes(storage.objects[doc.storage_key])
+    assert [s.id for s in revised.slides][6:8] == [258, 266]
+    assert revised.slides[-1].layout == "Title Only"
+    assert "[p3] (노트) 인사만 짧게." in revised.view(1, 3).text
+    assert revised.check(storage.objects[doc.storage_key]) == []

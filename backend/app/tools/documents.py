@@ -23,6 +23,7 @@ from app.documents.editing import service as editing
 from app.documents.editing.docx import LINE_BREAK, WALL, ParagraphView
 from app.documents.editing.docx_objects import PROPERTY_LABELS
 from app.documents.editing.text import (
+    SLIDE_OPS,
     Change,
     DocumentProperties,
     Edit,
@@ -217,7 +218,8 @@ PPTX_VIEW_LEGEND = (
     f"other objects. {LINE_BREAK} is a line break inside the paragraph and {WALL} an object such "
     "as an equation; field values such as dates or slide numbers cannot be edited. Empty "
     "paragraphs are not shown but keep their number, and date, footer and slide number "
-    "placeholders are left out."
+    "placeholders are left out. 레이아웃: in the (문서 정보: …) line lists the layout names "
+    "add_slide can use."
 )
 """PPTX 보기 결과 끝에 붙이는 범례."""
 
@@ -324,6 +326,8 @@ def make_view_document_for_edit(settings: Settings) -> BaseTool:
             shown = f"슬라이드 {info['slides']}장"
             if size := info.get("size"):
                 shown += f" · {size}"
+            if layouts := info.get("layouts"):
+                shown += f" · 레이아웃: {layouts}"
             header += f"\n(문서 정보: {shown})"
         else:
             view = numbered_lines(loaded.text, start, limit, max_chars, query=query)
@@ -431,6 +435,14 @@ class DocumentEdit(BaseModel):
         "set_footer",
         "insert_toc",
         "set_properties",
+        "add_slide",
+        "duplicate_slide",
+        "delete_slide",
+        "move_slide",
+        "hide_slide",
+        "show_slide",
+        "set_notes",
+        "delete_shape",
     ] = Field(
         default="replace",
         description=(
@@ -439,8 +451,19 @@ class DocumentEdit(BaseModel):
             "paragraph?]: replace old_text with new_text; in Word and PowerPoint documents, an "
             "empty old_text with paragraph fills that empty paragraph (such as an empty table "
             "cell or placeholder). PowerPoint presentations also take merge, insert_paragraph, "
-            "delete_paragraph (each within the same text box) and set_style with a bullet level "
-            'such as "수준 2" as style; the other kinds are for Word documents only. '
+            "delete_paragraph (each within the same text box), set_style with a bullet level "
+            'such as "수준 2" as style, and the slide kinds below; the other kinds are for Word '
+            "documents only. "
+            "Slides (PowerPoint only; slide is the slide number in the view): add_slide [layout, "
+            "slide? (default: at the end), position?, new_text? (first line: the title, other "
+            'lines: body paragraphs, "- " and "  - " for bullet levels 1 and 2)]; '
+            "duplicate_slide [slide] puts the copy right after it; delete_slide [slide]; "
+            "move_slide [slide, position, target (the slide number to move next to)]; hide_slide "
+            "/ show_slide [slide] skip it in the slide show or show it again; set_notes [slide, "
+            "new_text] replaces the speaker notes (one paragraph per line, empty clears them, "
+            "created if missing); delete_shape [paragraph (any paragraph in it), or slide and "
+            "target (the shape name in the view)] deletes a text box, picture, table, chart or "
+            "other shape, but not placeholders or animated shapes. "
             "Paragraphs: merge [paragraph] joins it with the next paragraph; insert_paragraph "
             "[paragraph, position, new_text, style?]; insert_markdown [paragraph (not in a "
             "table), position, new_text] adds Markdown content such as headings, lists, tables "
@@ -497,10 +520,26 @@ class DocumentEdit(BaseModel):
     paragraph: str | None = Field(
         default=None,
         description=(
-            'Word documents only: a paragraph label from the view, such as "p12". With replace, '
-            "comment and format it only narrows the search. Labels always mean the numbers "
-            "shown in the view before this call, even after earlier edits in the same call "
-            "split or remove paragraphs."
+            'Word and PowerPoint documents: a paragraph label from the view, such as "p12". With '
+            "replace, comment and format it only narrows the search. Labels always mean the "
+            "numbers shown in the view before this call, even after earlier edits in the same "
+            "call split or remove paragraphs or slides."
+        ),
+    )
+    slide: int | None = Field(
+        default=None,
+        description=(
+            "PowerPoint slide kinds: the slide number from the view (=== 슬라이드 3 … === is 3). "
+            "Like paragraph labels, it always means the number before this call, even after "
+            "earlier edits in the same call add, delete or move slides. Slides added or copied "
+            "in this call cannot be referred to until you view the new version."
+        ),
+    )
+    layout: str | None = Field(
+        default=None,
+        description=(
+            'add_slide: a layout name listed in the view header (레이아웃: …), such as "Title '
+            'and Content".'
         ),
     )
     position: Literal["after", "before"] = Field(
@@ -512,6 +551,8 @@ class DocumentEdit(BaseModel):
         description=(
             'move_paragraph: the paragraph label to move next to, such as "p3"; with '
             "whole_section, after a heading means after that heading's whole section. "
+            'move_slide: the slide number to move next to, such as "5". delete_shape: the '
+            'shape name, such as "설명 상자". '
             'edit_image: the image to put in place of image ("g3" or "img:…").'
         ),
     )
@@ -662,7 +703,12 @@ def _format_revision(revision: editing.Revision) -> str:
             )
         lines.append(f"{line} ({'; '.join(notes)})" if notes else line)
     restructured = any(c.kind != "replace" or "split" in c.note for c in revision.changes)
-    if restructured:
+    if any(c.kind in SLIDE_OPS for c in revision.changes):
+        lines.append(
+            "Slide and paragraph numbers changed in the new version: call "
+            "view_document_for_edit on it before using slide numbers or paragraph labels again."
+        )
+    elif restructured:
         lines.append(
             "Paragraph numbers changed in the new version: call view_document_for_edit on it "
             "before using paragraph labels again."
@@ -716,9 +762,10 @@ def make_edit_document(settings: Settings) -> BaseTool:
         """Edit a TXT, MD, CSV, Word (DOCX) or PowerPoint (PPTX) document in this conversation.
 
         Text files are changed by replacing text. PowerPoint presentations keep their
-        formatting and layout: you can change the text of slides, tables and speaker notes
-        and add, delete, merge or re-level paragraphs inside a text box, but not add or
-        remove slides, shapes, charts or SmartArt. Word documents keep their formatting (bold,
+        formatting and layout: you can change the text of slides, tables and speaker notes,
+        add, delete, merge or re-level paragraphs inside a text box, add (from a layout),
+        duplicate, delete, move, hide and show slides, write speaker notes and delete shapes,
+        but not add new shapes or change charts, SmartArt or layouts. Word documents keep their formatting (bold,
         colors, tables, images, headers): replace changes only the replaced characters, and the
         other kinds of edits (see op) change paragraphs, sections, tables, comments, tracked
         changes, images, footnotes, headers and footers, the table of contents and the
@@ -791,6 +838,8 @@ def make_edit_document(settings: Settings) -> BaseTool:
                             properties=DocumentProperties(**e.properties.model_dump())
                             if e.properties is not None
                             else None,
+                            slide=e.slide,
+                            layout=e.layout or None,
                         )
                         for e in parsed
                     ],

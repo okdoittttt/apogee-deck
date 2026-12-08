@@ -76,8 +76,11 @@ def test_screen_order_differs_from_file_names():
     assert text.startswith('=== 슬라이드 1 [id 256] · 레이아웃 "Title and Content" ===')
 
 
-def test_properties_show_slide_count_and_aspect():
-    assert PptxDocument.from_bytes(deck_bytes()).properties() == {"slides": "10", "size": "16:9"}
+def test_properties_show_slide_count_aspect_and_layouts():
+    properties = PptxDocument.from_bytes(deck_bytes()).properties()
+    assert (properties["slides"], properties["size"]) == ("10", "16:9")
+    assert properties["layouts"].startswith("Title Slide, Title and Content, Section Header")
+    assert properties["layouts"].count(", ") == 10
 
 
 # --- 도형 -----------------------------------------------------------------------------------
