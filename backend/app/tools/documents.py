@@ -23,7 +23,14 @@ from app.documents import service as documents
 from app.documents.editing import service as editing
 from app.documents.editing.docx import LINE_BREAK, WALL, ParagraphView
 from app.documents.editing.docx_objects import PROPERTY_LABELS
-from app.documents.editing.pptx_create import Column, SlideContent, Stat, Table, TableSource
+from app.documents.editing.pptx_create import (
+    Column,
+    Item,
+    SlideContent,
+    Stat,
+    Table,
+    TableSource,
+)
 from app.documents.editing.text import (
     SLIDE_OPS,
     Change,
@@ -405,6 +412,141 @@ class PropertiesArg(BaseModel):
     keywords: str | None = Field(default=None, description="Keywords, separated by commas.")
 
 
+class ColumnArg(BaseModel):
+    """``two_column`` 슬라이드의 한쪽 (모델이 채우는 인자라 설명은 영어로 쓴다)."""
+
+    model_config = _MODEL_FACING
+
+    heading: str = Field(default="", description="Short heading of this side.")
+    body: str = Field(
+        description="Bullet lines, one per line. Indent a line by two spaces to nest it."
+    )
+
+
+class StatArg(BaseModel):
+    """``stats`` 슬라이드의 수치 하나 (모델이 채우는 인자라 설명은 영어로 쓴다)."""
+
+    model_config = _MODEL_FACING
+
+    value: str = Field(description='The number to show large, short (for example "42%", "1.2만").')
+    label: str = Field(default="", description="A few words saying what the number is.")
+
+
+class ItemArg(BaseModel):
+    """``cards``·``steps``·``timeline``·``agenda`` 의 항목 하나 (모델이 채우는 인자라 설명은 영어로 쓴다)."""
+
+    model_config = _MODEL_FACING
+
+    heading: str = Field(
+        description="The short bold part: a name, a step, a date or period (timeline), an entry."
+    )
+    text: str = Field(
+        default="", description="A short explanation of one or two lines (not for agenda)."
+    )
+
+
+class TableArg(BaseModel):
+    """``table`` 슬라이드의 표 (모델이 채우는 인자라 설명은 영어로 쓴다)."""
+
+    model_config = _MODEL_FACING
+
+    columns: list[str] = Field(
+        default_factory=list,
+        description=("Header row. With source, the CSV columns to include (all columns if empty)."),
+    )
+    rows: list[list[str]] = Field(
+        default_factory=list, description="Body rows, one list of cells per row (not with source)."
+    )
+    source: str | None = Field(
+        default=None,
+        description=(
+            "document_id of a CSV document attached to this conversation. Its cells are "
+            "copied exactly, so prefer this over copying numbers into rows."
+        ),
+    )
+
+
+class SlideSpec(BaseModel):
+    """``create_presentation`` 의 슬라이드 하나 (모델이 채우는 인자라 설명은 영어로 쓴다)."""
+
+    model_config = _MODEL_FACING
+
+    kind: Literal[
+        "title",
+        "section",
+        "bullets",
+        "two_column",
+        "table",
+        "stats",
+        "cards",
+        "steps",
+        "timeline",
+        "quote",
+        "agenda",
+        "closing",
+    ] = Field(
+        description=(
+            "Every kind has a title. title: the cover (+ subtitle). section: a divider between "
+            "parts (+ subtitle). bullets: points that need a sentence each (+ body). "
+            "two_column: a comparison such as before/after or pros/cons (+ left, right). "
+            "table: data in rows and columns (+ table). stats: 2 to 4 numbers that are the "
+            "message (+ stats). cards: 2 to 4 features, benefits or parts side by side (+ items). "
+            "steps: a process or method of 3 to 5 steps in order (+ items). timeline: a schedule, "
+            "history or roadmap of 3 to 6 dates (+ items). quote: one key message or quotation "
+            "(+ quote, source). agenda: the contents (+ items, or leave items empty to list the "
+            "section slides). closing: the last slide (+ subtitle)."
+        )
+    )
+    title: str = Field(description="Slide title, short (one line).")
+    subtitle: str | None = Field(
+        default=None, description="title, section and closing only: one or two short lines."
+    )
+    body: str | None = Field(
+        default=None,
+        description=(
+            "bullets only: bullet lines, one per line. Indent a line by two spaces to nest it. "
+            "Keep it to about 3 to 6 short lines."
+        ),
+    )
+    left: ColumnArg | None = Field(default=None, description="two_column only: left side.")
+    right: ColumnArg | None = Field(default=None, description="two_column only: right side.")
+    table: TableArg | None = Field(default=None, description="table only.")
+    stats: list[StatArg] | None = Field(default=None, description="stats only: 2 to 4 numbers.")
+    items: list[ItemArg] | None = Field(
+        default=None, description="cards, steps, timeline and agenda only: the items in order."
+    )
+    quote: str | None = Field(
+        default=None, description="quote only: the quotation or key message, one or two sentences."
+    )
+    source: str | None = Field(
+        default=None, description="quote only: who said it or where it comes from (optional)."
+    )
+    notes: str | None = Field(default=None, description="Speaker notes for this slide.")
+
+    def content(self) -> SlideContent:
+        """``pptx_create`` 가 받는 모양으로 바꾼다."""
+        table: Table | TableSource | None = None
+        if self.table is not None:
+            if self.table.source:
+                table = TableSource(self.table.source, list(self.table.columns))
+            else:
+                table = Table(list(self.table.columns), [list(r) for r in self.table.rows])
+        return SlideContent(
+            kind=self.kind,
+            title=self.title,
+            subtitle=self.subtitle,
+            body=self.body,
+            left=Column(self.left.heading, self.left.body) if self.left else None,
+            right=Column(self.right.heading, self.right.body) if self.right else None,
+            table=table,
+            stats=[Stat(s.value, s.label) for s in self.stats] if self.stats else None,
+            items=[Item(i.heading, i.text) for i in self.items] if self.items is not None else None,
+            quote=self.quote,
+            source=self.source,
+            notes=self.notes,
+        )
+
+
 class DocumentEdit(BaseModel):
     """``edit_document`` 의 수정 하나 (모델이 채우는 인자라 설명은 영어로 쓴다)."""
 
@@ -450,7 +592,8 @@ class DocumentEdit(BaseModel):
         description=(
             "What to do. The fields each kind uses are in brackets (? = optional). "
             "replace (default, the only kind for text files) [old_text, new_text, replace_all?, "
-            "paragraph?]: replace old_text with new_text; in Word and PowerPoint documents, an "
+            "paragraph?]: replace old_text with new_text (old_text disappears: to add a line or "
+            "item next to it, use insert_paragraph instead); in Word and PowerPoint documents, an "
             "empty old_text with paragraph fills that empty paragraph (such as an empty table "
             "cell or placeholder). PowerPoint presentations also take merge, insert_paragraph, "
             "delete_paragraph (each within the same text box), set_style with a bullet level "
@@ -458,7 +601,8 @@ class DocumentEdit(BaseModel):
             "documents only. "
             "Slides (PowerPoint only; slide is the slide number in the view): add_slide [layout, "
             "slide? (default: at the end), position?, new_text? (first line: the title, other "
-            'lines: body paragraphs, "- " and "  - " for bullet levels 1 and 2)]; '
+            'lines: body paragraphs, "- " and "  - " for bullet levels 1 and 2)], or add_slide '
+            "[slide_spec, slide?, position?] for a table, numbers or another designed slide; "
             "duplicate_slide [slide] puts the copy right after it; delete_slide [slide]; "
             "move_slide [slide, position, target (the slide number to move next to)]; hide_slide "
             "/ show_slide [slide] skip it in the slide show or show it again; set_notes [slide, "
@@ -542,6 +686,14 @@ class DocumentEdit(BaseModel):
         description=(
             'add_slide: a layout name listed in the view header (레이아웃: …), such as "Title '
             'and Content".'
+        ),
+    )
+    slide_spec: SlideSpec | None = Field(
+        default=None,
+        description=(
+            "add_slide: a slide drawn like create_presentation does (for example a table, stats, "
+            "cards or steps slide), in this presentation's colors and fonts. Use it instead of "
+            "layout and new_text to add data, numbers or a designed slide to an existing deck."
         ),
     )
     position: Literal["after", "before"] = Field(
@@ -765,9 +917,10 @@ def make_edit_document(settings: Settings) -> BaseTool:
 
         Text files are changed by replacing text. PowerPoint presentations keep their
         formatting and layout: you can change the text of slides, tables and speaker notes,
-        add, delete, merge or re-level paragraphs inside a text box, add (from a layout),
+        add, delete, merge or re-level paragraphs inside a text box, add slides (from a layout,
+        or drawn like create_presentation with slide_spec: tables, numbers, cards, steps …),
         duplicate, delete, move, hide and show slides, write speaker notes and delete shapes,
-        but not add new shapes or change charts, SmartArt or layouts. Word documents keep their formatting (bold,
+        but not add other shapes or change charts, SmartArt or layouts. Word documents keep their formatting (bold,
         colors, tables, images, headers): replace changes only the replaced characters, and the
         other kinds of edits (see op) change paragraphs, sections, tables, comments, tracked
         changes, images, footnotes, headers and footers, the table of contents and the
@@ -842,6 +995,7 @@ def make_edit_document(settings: Settings) -> BaseTool:
                             else None,
                             slide=e.slide,
                             layout=e.layout or None,
+                            slide_spec=e.slide_spec.content() if e.slide_spec else None,
                         )
                         for e in parsed
                     ],
@@ -986,98 +1140,6 @@ def make_create_document(settings: Settings) -> BaseTool:
     return create_document
 
 
-class ColumnArg(BaseModel):
-    """``two_column`` 슬라이드의 한쪽 (모델이 채우는 인자라 설명은 영어로 쓴다)."""
-
-    model_config = _MODEL_FACING
-
-    heading: str = Field(default="", description="Short heading of this side.")
-    body: str = Field(
-        description="Bullet lines, one per line. Indent a line by two spaces to nest it."
-    )
-
-
-class StatArg(BaseModel):
-    """``stats`` 슬라이드의 수치 하나 (모델이 채우는 인자라 설명은 영어로 쓴다)."""
-
-    model_config = _MODEL_FACING
-
-    value: str = Field(description='The number to show large, short (for example "42%", "1.2만").')
-    label: str = Field(default="", description="A few words saying what the number is.")
-
-
-class TableArg(BaseModel):
-    """``table`` 슬라이드의 표 (모델이 채우는 인자라 설명은 영어로 쓴다)."""
-
-    model_config = _MODEL_FACING
-
-    columns: list[str] = Field(
-        default_factory=list,
-        description=("Header row. With source, the CSV columns to include (all columns if empty)."),
-    )
-    rows: list[list[str]] = Field(
-        default_factory=list, description="Body rows, one list of cells per row (not with source)."
-    )
-    source: str | None = Field(
-        default=None,
-        description=(
-            "document_id of a CSV document attached to this conversation. Its cells are "
-            "copied exactly, so prefer this over copying numbers into rows."
-        ),
-    )
-
-
-class SlideSpec(BaseModel):
-    """``create_presentation`` 의 슬라이드 하나 (모델이 채우는 인자라 설명은 영어로 쓴다)."""
-
-    model_config = _MODEL_FACING
-
-    kind: Literal["title", "section", "bullets", "two_column", "table", "stats", "closing"] = Field(
-        description=(
-            "title: cover (title + subtitle). section: divider between parts (title + "
-            "subtitle). bullets: title + body. two_column: title + left + right, for "
-            "comparisons. table: title + table. stats: title + 2 to 4 key numbers. "
-            "closing: last slide (title + subtitle)."
-        )
-    )
-    title: str = Field(description="Slide title, short (one line).")
-    subtitle: str | None = Field(
-        default=None, description="title, section and closing only: one or two short lines."
-    )
-    body: str | None = Field(
-        default=None,
-        description=(
-            "bullets only: bullet lines, one per line. Indent a line by two spaces to nest it. "
-            "Keep it to about 3 to 6 short lines."
-        ),
-    )
-    left: ColumnArg | None = Field(default=None, description="two_column only: left side.")
-    right: ColumnArg | None = Field(default=None, description="two_column only: right side.")
-    table: TableArg | None = Field(default=None, description="table only.")
-    stats: list[StatArg] | None = Field(default=None, description="stats only: 2 to 4 numbers.")
-    notes: str | None = Field(default=None, description="Speaker notes for this slide.")
-
-    def content(self) -> SlideContent:
-        """``pptx_create`` 가 받는 모양으로 바꾼다."""
-        table: Table | TableSource | None = None
-        if self.table is not None:
-            if self.table.source:
-                table = TableSource(self.table.source, list(self.table.columns))
-            else:
-                table = Table(list(self.table.columns), [list(r) for r in self.table.rows])
-        return SlideContent(
-            kind=self.kind,
-            title=self.title,
-            subtitle=self.subtitle,
-            body=self.body,
-            left=Column(self.left.heading, self.left.body) if self.left else None,
-            right=Column(self.right.heading, self.right.body) if self.right else None,
-            table=table,
-            stats=[Stat(s.value, s.label) for s in self.stats] if self.stats else None,
-            notes=self.notes,
-        )
-
-
 def make_create_presentation(settings: Settings) -> BaseTool:
     """슬라이드 종류와 칸별 글로 새 PowerPoint 발표자료를 만드는 도구를 만든다 (설계 ``works/pptx/15-create.md``).
 
@@ -1101,15 +1163,18 @@ def make_create_presentation(settings: Settings) -> BaseTool:
 
         Use it when the user asks for slides, a presentation or a PowerPoint file. Choose a
         kind for each slide and write only its text; the layout, fonts and colors come from
-        the template. A usual deck: title, then sections with bullets, two_column, table or
-        stats slides, then closing. Keep slides short: a slide title in one line, about 3 to
-        6 bullet lines of a few words each. For data in an attached CSV, use a table slide
-        with table.source so the numbers are copied exactly; long tables continue on extra
-        slides automatically. Put details the presenter should say in notes, not on the
-        slide. Charts and pictures cannot be added yet.
+        the template, and the font size is chosen to fit the text. A usual deck: title, then
+        sections with content slides, then closing. Pick the kind that shows the content best
+        (see kind) and vary the kinds: do not use the same kind for three slides in a row, and
+        when 2 to 4 numbers are the point, use stats instead of bullets. Keep slides short: a
+        slide title in one line, about 3 to 6 bullet lines of a few words each. For data in an
+        attached CSV, use a table slide with table.source so the numbers are copied exactly;
+        long tables continue on extra slides automatically. Put details the presenter should
+        say in notes, not on the slide. Charts and pictures cannot be added yet.
 
-        If some text does not fit, nothing is created and the error lists the parts to
-        shorten; call again with all the slides, shortening only those parts. To change the
+        If some text does not fit even in the smallest font, nothing is created and the error
+        lists the parts to shorten; call again with all the slides, shortening only those
+        parts. To change the
         presentation later, use edit_document with the document_id this returns.
 
         Args:

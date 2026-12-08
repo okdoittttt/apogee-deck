@@ -264,7 +264,9 @@ def test_overflow_makes_nothing_and_names_the_parts():
             SlideContent("title", "제목 " * 40),
         )
     message = str(info.value)
-    assert message.startswith("Some text does not fit, so no file was made.")
+    assert message.startswith(
+        "Some text does not fit even in the smallest font, so no file was made."
+    )
     assert "slide 2 (bullets) body needs about" in message and "shorten it by about" in message
     assert "slide 3 (title) title needs about" in message
     assert "slide 1" not in message

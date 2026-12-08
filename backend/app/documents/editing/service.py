@@ -462,6 +462,7 @@ async def create_revision(
                 "PowerPoint has no tracked changes, so this presentation cannot be edited with "
                 "track_changes. Edit it without track_changes."
             )
+        edits = await _resolve_slide_specs(session, storage, conversation_id, edits)
         changes, failures = loaded.document.apply_some(edits)
         if not changes:
             raise text.combine_failures(failures)
@@ -775,6 +776,26 @@ async def create_new_presentation(
         notes=created.notes,
         template_id=template_id,
     )
+
+
+async def _resolve_slide_specs(
+    session: AsyncSession, storage: ObjectStorage, conversation_id: str, edits: Sequence[Edit]
+) -> list[Edit]:
+    """``add_slide`` 의 ``slide_spec`` 표 ``source``(CSV)를 칸 그대로인 표로 바꾼다.
+
+    Raises:
+        EditError: CSV 문서를 읽을 수 없거나 열 이름이 없을 때 (``Edit N:`` 으로 시작).
+    """
+    resolved: list[Edit] = []
+    for index, edit in enumerate(edits, 1):
+        if edit.slide_spec is not None and isinstance(edit.slide_spec.table, TableSource):
+            try:
+                spec = await _resolve_table(session, storage, conversation_id, 0, edit.slide_spec)
+            except EditError as exc:
+                raise EditError(str(exc).replace("slide 0:", f"Edit {index}:"), index) from exc
+            edit = replace(edit, slide_spec=spec)
+        resolved.append(edit)
+    return resolved
 
 
 async def _resolve_table(

@@ -1,6 +1,6 @@
 """PPTX 생성의 기본 템플릿(``deck-default.pptx``)을 만든다.
 
-설계: ``works/pptx/15-create.md`` §3. 만든 파일은 저장소에 넣고, 앱은 이 파일을 사용자 템플릿과 똑같이 읽는다
+설계: ``works/pptx/15-create.md`` §3, ``works/pptx/16-advanced.md`` §3 (6단계 다듬기). 만든 파일은 저장소에 넣고, 앱은 이 파일을 사용자 템플릿과 똑같이 읽는다
 (``app/documents/editing/pptx_create.py`` 의 템플릿 분석). 이 스크립트는 처음 뼈대용이다. 디자인을
 PowerPoint·Keynote 로 다듬었다면 파일만 바꾸고 이 스크립트는 다시 돌리지 않는다.
 
@@ -118,6 +118,37 @@ def bar(shape_id: int, x: float, y: float, w: float, h: float, color: str) -> st
     )
 
 
+def deco(
+    shape_id: int,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    color: str,
+    geometry: str = "rect",
+    name: str = "꾸밈",
+) -> str:
+    """레이아웃의 꾸밈 도형 (글자 없음, 테마 색)."""
+    return (
+        f'<p:sp><p:nvSpPr><p:cNvPr id="{shape_id}" name="{name}"/><p:cNvSpPr/><p:nvPr '
+        f'userDrawn="1"/></p:nvSpPr><p:spPr>{xfrm(x, y, w, h)}<a:prstGeom prst="{geometry}">'
+        f'<a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val="{color}"/></a:solidFill>'
+        "<a:ln><a:noFill/></a:ln></p:spPr></p:sp>"
+    )
+
+
+def slide_number(shape_id: int) -> str:
+    """슬라이드 번호 자리표시자 (위치·서식은 마스터에서 물려받는다)."""
+    return placeholder(
+        shape_id, "슬라이드 번호 개체 틀", '<p:ph type="sldNum" sz="quarter" idx="4"/>'
+    ).replace(
+        '<a:p><a:endParaRPr lang="ko-KR" altLang="en-US"/></a:p>',
+        '<a:p><a:fld id="{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}" type="slidenum"><a:rPr '
+        'lang="ko-KR" altLang="en-US"/><a:t>‹#›</a:t></a:fld><a:endParaRPr lang="ko-KR" '
+        'altLang="en-US"/></a:p>',
+    )
+
+
 def level(n: int, size: int, *, bullet: str | None, color: str = "tx1") -> str:
     """본문 글머리 수준 하나 (``a:lvlNpPr``)."""
     mar = 0.3 + 0.35 * (n - 1)
@@ -223,7 +254,7 @@ def master(layout_count: int) -> str:
     title_style = (
         f'<a:titleStyle><a:lvl1pPr algn="l" defTabSz="{emu(0.5)}" rtl="0" eaLnBrk="1" '
         'latinLnBrk="0" hangingPunct="1"><a:lnSpc><a:spcPct val="100000"/></a:lnSpc>'
-        '<a:spcBef><a:spcPct val="0"/></a:spcBef><a:buNone/><a:defRPr sz="2800" b="1" '
+        '<a:spcBef><a:spcPct val="0"/></a:spcBef><a:buNone/><a:defRPr sz="3200" b="1" '
         'kern="1200"><a:solidFill><a:schemeClr val="tx2"/></a:solidFill><a:latin '
         'typeface="+mj-lt"/><a:ea typeface="+mj-ea"/><a:cs typeface="+mj-cs"/></a:defRPr>'
         "</a:lvl1pPr></a:titleStyle>"
@@ -291,7 +322,7 @@ def layouts() -> list[tuple[str, str]]:
             2,
             "제목 1",
             '<p:ph type="ctrTitle"/>',
-            geometry=xfrm(0.9, 2.2, 11.5, 1.7),
+            geometry=xfrm(0.9, 2.2, 8.6, 1.7),
             body_pr='<a:bodyPr anchor="b"><a:normAutofit/></a:bodyPr>',
             lst_style=centered(40, "bg1", bold=True),
             prompt="제목을 입력하십시오",
@@ -300,12 +331,14 @@ def layouts() -> list[tuple[str, str]]:
             3,
             "부제목 2",
             '<p:ph type="subTitle" idx="1"/>',
-            geometry=xfrm(0.9, 4.2, 11.5, 1.1),
+            geometry=xfrm(0.9, 4.2, 8.6, 1.1),
             body_pr="<a:bodyPr><a:normAutofit/></a:bodyPr>",
             lst_style=centered(20, "bg2"),
             prompt="부제목을 입력하십시오",
         )
-        + bar(4, 1.0, 4.05, 1.2, 0.06, "accent1"),
+        + bar(4, 1.0, 4.05, 1.2, 0.06, "accent1")
+        + deco(5, 10.3, 0.0, 3.6, 7.5, "accent1", "parallelogram", "사선 띠")
+        + deco(6, 9.75, 0.0, 0.45, 7.5, "accent2", "parallelogram", "사선 줄"),
         background="tx2",
         own=True,
     )
@@ -337,7 +370,8 @@ def layouts() -> list[tuple[str, str]]:
         "제목 및 내용",
         "obj",
         placeholder(2, "제목 1", '<p:ph type="title"/>', prompt="제목")
-        + placeholder(3, "내용 개체 틀 2", '<p:ph idx="1"/>', prompt="내용"),
+        + placeholder(3, "내용 개체 틀 2", '<p:ph idx="1"/>', prompt="내용")
+        + slide_number(4),
     )
     half = 5.9
     right = 0.6 + half + 0.33
@@ -386,10 +420,13 @@ def layouts() -> list[tuple[str, str]]:
                 '<a:lvl2pPr><a:defRPr sz="1600"/></a:lvl2pPr>'
             ),
             prompt="오른쪽 내용",
-        ),
+        )
+        + slide_number(7),
     )
     title_only = layout(
-        "제목만", "titleOnly", placeholder(2, "제목 1", '<p:ph type="title"/>', prompt="제목")
+        "제목만",
+        "titleOnly",
+        placeholder(2, "제목 1", '<p:ph type="title"/>', prompt="제목") + slide_number(3),
     )
     closing = layout(
         "끝맺음",
@@ -411,7 +448,9 @@ def layouts() -> list[tuple[str, str]]:
             body_pr="<a:bodyPr><a:normAutofit/></a:bodyPr>",
             lst_style=centered(20, "bg2", align="ctr"),
             prompt="연락처·질문",
-        ),
+        )
+        + deco(4, 0.0, 6.85, 13.333, 0.06, "accent2", name="아래 줄")
+        + deco(5, 0.0, 6.91, 13.333, 0.59, "accent1", name="아래 띠"),
         background="tx2",
         own=True,
     )

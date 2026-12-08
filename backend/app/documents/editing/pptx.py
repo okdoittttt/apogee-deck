@@ -1431,7 +1431,12 @@ class PptxDocument:
         return self._slide_change(index, edit, edit.slide or 0, note)
 
     def _add_slide(self, index: int, edit: Edit) -> Change:
-        """레이아웃으로 새 슬라이드를 만든다. ``new_text`` 의 첫 줄은 제목, 나머지 줄은 본문 문단이다."""
+        """레이아웃으로 새 슬라이드를 만든다. ``new_text`` 의 첫 줄은 제목, 나머지 줄은 본문 문단이다.
+
+        ``slide_spec`` 이 있으면 생성 도구의 슬라이드 종류로 그린다 (``_add_designed_slide``).
+        """
+        if edit.slide_spec is not None:
+            return self._add_designed_slide(index, edit)
         layouts = self._layouts()
         names = ", ".join(self.layouts())
         wanted = (edit.layout or "").strip()
@@ -1458,6 +1463,27 @@ class PptxDocument:
         note = f'added a new slide (id {new_id}, layout "{self._layout_name(layout)}") {where}'
         if filled:
             note += f": {filled}"
+        return self._slide_change(index, edit, edit.slide or len(self._start_ids) + 1, note)
+
+    def _add_designed_slide(self, index: int, edit: Edit) -> Change:
+        """생성 도구의 슬라이드 종류(수치·표·카드 …)로 새 슬라이드를 만든다 (설계 16 §6).
+
+        이 덱의 레이아웃·테마를 생성 도구처럼 분석해서 그리므로 덱의 색·글꼴을 따른다.
+        """
+        # 생성 모듈이 이 모듈을 가져오므로 여기서 가져온다 (순환 import 를 피한다).
+        from app.documents.editing.pptx_create import add_designed_slide
+
+        assert edit.slide_spec is not None
+        if (edit.layout or "").strip() or edit.new_text.strip():
+            raise EditError(
+                f"Edit {index}: give either slide_spec or layout with new_text, not both.", index
+            )
+        near = self._slide(index, edit.slide) if edit.slide is not None else None
+        position = _position(index, edit.position)
+        added = add_designed_slide(self, index, edit.slide_spec, near, position)
+        where = f"{position} {self._describe(near)}" if near is not None else "at the end"
+        count = f"{len(added)} new slides" if len(added) > 1 else "a new slide"
+        note = f"added {count} {where}: {'; '.join(added)}"
         return self._slide_change(index, edit, edit.slide or len(self._start_ids) + 1, note)
 
     def _set_notes(self, index: int, edit: Edit) -> Change:

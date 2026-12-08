@@ -20,9 +20,12 @@ import io
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from app.core.errors import ToolError
+
+if TYPE_CHECKING:
+    from app.documents.editing.pptx_create import SlideContent
 
 BOM = b"\xef\xbb\xbf"
 """UTF-8 BOM."""
@@ -210,6 +213,8 @@ class Edit:
         slide: PowerPoint 슬라이드 구조 수정(``SLIDE_OPS``)에서 다룰 슬라이드의 화면 번호 (1부터, 호출을
             시작할 때의 번호). ``add_slide`` 에서는 새 슬라이드를 넣을 기준 (없으면 맨 끝).
         layout: ``add_slide`` 에서 새 슬라이드의 레이아웃 이름 (예: ``"Title and Content"``).
+        slide_spec: ``add_slide`` 에서 레이아웃 대신 생성 도구의 슬라이드 종류로 그릴 슬라이드
+            (``layout`` 과 둘 중 하나, 설계 ``works/pptx/16-advanced.md`` §6).
     """
 
     old_text: str = ""
@@ -235,6 +240,7 @@ class Edit:
     properties: DocumentProperties | None = None
     slide: int | None = None
     layout: str | None = None
+    slide_spec: "SlideContent | None" = None
 
 
 @dataclass(frozen=True)

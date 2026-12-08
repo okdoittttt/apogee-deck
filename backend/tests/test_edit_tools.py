@@ -204,6 +204,7 @@ def test_edit_schema_describes_edits():
         "properties",
         "slide",
         "layout",
+        "slide_spec",
     }
     assert {
         "merge",
