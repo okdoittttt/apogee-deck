@@ -648,37 +648,16 @@ async def create_new_document(
         if kind is DocumentKind.CSV:
             text.check_new_csv(body)
         data = text.encode(body, new_document_shape(kind))
-    if len(data) > max_bytes:
-        raise EditError(
-            f"The document would be {len(data):,} bytes, larger than the limit of "
-            f"{max_bytes:,} bytes."
-        )
-    conv_id = _parse_id(conversation_id)
-    if conv_id is None:
-        raise EditError("This conversation cannot store documents.")
-    owner = await session.scalar(select(Conversation.user_id).where(Conversation.id == conv_id))
-    if owner is None:
-        raise EditError("This conversation cannot store documents.")
-
-    doc = Document(
-        id=uuid.uuid4(),
-        user_id=owner,
-        conversation_id=conv_id,
-        revision=1,
-        created_by="agent",
+    doc = await _store_new_document(
+        session,
+        storage,
+        conversation_id=conversation_id,
         filename=name,
-        kind=kind.value,
-        mime_type=MIME_TYPES[kind],
-        size_bytes=len(data),
-        sha256=hashlib.sha256(data).hexdigest(),
-        status="ready" if created is None else "processing",
+        kind=kind,
+        data=data,
+        max_bytes=max_bytes,
         content=body if created is None else None,
-        parsed_at=datetime.now(UTC) if created is None else None,
     )
-    doc.storage_key = storage_key(doc.id)
-    await storage.put(doc.storage_key, data, doc.mime_type)
-    session.add(doc)
-    await session.commit()
     if created is None:
         lines = body.count("\n") + (0 if body.endswith("\n") else 1)
         return NewDocument(doc.id, doc.filename, doc.kind, doc.size_bytes, lines)
@@ -695,3 +674,65 @@ async def create_new_document(
         notes=created.notes,
         template_id=template_id,
     )
+
+
+async def _store_new_document(
+    session: AsyncSession,
+    storage: ObjectStorage,
+    *,
+    conversation_id: str,
+    filename: str,
+    kind: DocumentKind,
+    data: bytes,
+    max_bytes: int,
+    content: str | None,
+) -> Document:
+    """새로 만든 파일을 저장하고 지금 대화에 붙인다 (``revision`` 1, 직전 문서 없음). 이 함수가 commit 한다.
+
+    Args:
+        session: DB 세션.
+        storage: 첨부 저장소.
+        conversation_id: 지금 대화 ID (서버가 정한 값).
+        filename: 정리한 파일 이름.
+        kind: 문서 형식.
+        data: 파일 내용.
+        max_bytes: 최대 크기.
+        content: 텍스트 형식의 본문. 있으면 바로 ``ready``, 없으면(DOCX·PPTX) 파싱을 기다리는 ``processing``.
+
+    Returns:
+        저장한 문서 행.
+
+    Raises:
+        EditError: 너무 클 때, 대화를 찾을 수 없을 때.
+    """
+    if len(data) > max_bytes:
+        raise EditError(
+            f"The document would be {len(data):,} bytes, larger than the limit of "
+            f"{max_bytes:,} bytes."
+        )
+    conv_id = _parse_id(conversation_id)
+    if conv_id is None:
+        raise EditError("This conversation cannot store documents.")
+    owner = await session.scalar(select(Conversation.user_id).where(Conversation.id == conv_id))
+    if owner is None:
+        raise EditError("This conversation cannot store documents.")
+    doc = Document(
+        id=uuid.uuid4(),
+        user_id=owner,
+        conversation_id=conv_id,
+        revision=1,
+        created_by="agent",
+        filename=filename,
+        kind=kind.value,
+        mime_type=MIME_TYPES[kind],
+        size_bytes=len(data),
+        sha256=hashlib.sha256(data).hexdigest(),
+        status="ready" if content is not None else "processing",
+        content=content,
+        parsed_at=datetime.now(UTC) if content is not None else None,
+    )
+    doc.storage_key = storage_key(doc.id)
+    await storage.put(doc.storage_key, data, doc.mime_type)
+    session.add(doc)
+    await session.commit()
+    return doc
