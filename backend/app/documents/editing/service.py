@@ -38,6 +38,7 @@ from app.documents.editing import text
 from app.documents.editing.docx import DEFAULT_AUTHOR, DocxDocument
 from app.documents.editing.docx_create import build_docx
 from app.documents.editing.docx_objects import ImageData
+from app.documents.editing.hwpx import HwpxDocument
 from app.documents.editing.pptx import PptxDocument
 from app.documents.editing.pptx_create import SlideContent, Table, TableSource, build_presentation
 from app.documents.editing.text import Change, Edit, EditError, TextShape
@@ -50,7 +51,7 @@ logger = logging.getLogger(__name__)
 TEXT_KINDS = frozenset({DocumentKind.TXT, DocumentKind.MD, DocumentKind.CSV})
 """글자 그대로 고치는 텍스트 형식."""
 
-EDITABLE_KINDS = TEXT_KINDS | {DocumentKind.DOCX, DocumentKind.PPTX}
+EDITABLE_KINDS = TEXT_KINDS | {DocumentKind.DOCX, DocumentKind.PPTX, DocumentKind.HWPX}
 """지금 고칠 수 있는 형식."""
 
 NEW_DOCUMENT_KINDS = {
@@ -273,13 +274,30 @@ class EditablePptx:
     document: PptxDocument
 
 
+@dataclass(frozen=True)
+class EditableHwpx:
+    """고칠 한글(HWPX) 문서와 그 원본을 연 것.
+
+    Attributes:
+        source: 고칠 문서 행 (본문 ``content`` 는 읽지 않았다).
+        document: 원본 바이트로 연 HWPX.
+    """
+
+    source: Document
+    document: HwpxDocument
+
+
+Editable = EditableText | EditableDocx | EditablePptx | EditableHwpx
+"""``load_editable`` 이 여는 문서."""
+
+
 async def load_editable(
     session: AsyncSession,
     storage: ObjectStorage,
     *,
     document_id: str,
     conversation_id: str,
-) -> EditableText | EditableDocx | EditablePptx:
+) -> Editable:
     """고칠 문서를 확인하고 원본 바이트를 형식에 맞게 연다.
 
     지금 대화에 붙은 문서(이전 수정본 포함)만 고칠 수 있다. 프로젝트 문서는 아직 고치지 않는다.
@@ -295,12 +313,13 @@ async def load_editable(
         conversation_id: 지금 대화 ID (서버가 정한 값).
 
     Returns:
-        텍스트 형식이면 ``EditableText``, DOCX 면 ``EditableDocx``, PPTX 면 ``EditablePptx``.
+        텍스트 형식이면 ``EditableText``, DOCX 면 ``EditableDocx``, PPTX 면 ``EditablePptx``,
+        HWPX 면 ``EditableHwpx``.
 
     Raises:
         EditError: 문서가 없거나 다른 대화·프로젝트의 문서일 때, 고칠 수 없는 형식이거나 준비되지
             않았을 때, 원본이 저장소에서 지워졌을 때, 원본을 열 수 없을 때 (텍스트: 줄바꿈이 섞였거나
-            UTF-8 이 아님, DOCX·PPTX: 손상·매크로).
+            UTF-8 이 아님, DOCX·PPTX: 손상·매크로, HWPX: 손상·암호).
     """
     doc_id, conv_id = _parse_id(document_id), _parse_id(conversation_id)
     if doc_id is None or conv_id is None:
@@ -316,10 +335,16 @@ async def load_editable(
     )
     if source is None:
         raise _not_found(document_id)
+    if source.kind in (DocumentKind.HWP, DocumentKind.HWPML):
+        raise EditError(
+            "Hangul documents saved in the older HWP format cannot be edited yet. Ask the user "
+            "to open the file in Hangul, save it as HWPX (File > Save As > .hwpx) and attach that "
+            "file instead."
+        )
     if source.kind not in EDITABLE_KINDS:
         raise EditError(
             f"Editing {source.kind.upper()} documents is not supported yet. Only TXT, MD, CSV, "
-            "Word (DOCX) and PowerPoint (PPTX) documents can be edited."
+            "Word (DOCX), PowerPoint (PPTX) and Hangul (HWPX) documents can be edited."
         )
     if source.status != "ready" and source.created_by != "agent":
         raise EditError(
@@ -337,6 +362,8 @@ async def load_editable(
         return EditableDocx(source, DocxDocument.from_bytes(data))
     if source.kind == DocumentKind.PPTX:
         return EditablePptx(source, PptxDocument.from_bytes(data))
+    if source.kind == DocumentKind.HWPX:
+        return EditableHwpx(source, HwpxDocument.from_bytes(data))
     decoded, shape = text.decode(data)
     return EditableText(source, decoded, shape)
 
@@ -408,7 +435,7 @@ async def create_revision(
     적용할 수 없는 수정은 건너뛰고 이유를 ``Revision.failures`` 에 담는다. 하나도 적용하지 못하면 수정본을
     만들지 않고 오류를 올린다.
 
-    텍스트 형식은 바로 ``ready`` 로 기록한다. DOCX·PPTX 는 ``processing`` 으로 기록하고 업로드와 같은 파싱을
+    텍스트 형식은 바로 ``ready`` 로 기록한다. DOCX·PPTX·HWPX 는 ``processing`` 으로 기록하고 업로드와 같은 파싱을
     시작해서 ``parse_wait`` 초까지 기다린다.
 
     Args:
@@ -474,6 +501,25 @@ async def create_revision(
                 "The edited presentation failed an internal structure check, so it was not "
                 "saved. This is a problem in the editing tool, not in your edits: tell the user "
                 "that this change could not be made, and do not retry the same edits."
+            )
+        content, status = None, "processing"
+    elif isinstance(loaded, EditableHwpx):
+        if track_changes:
+            raise EditError(
+                "Tracked changes are not available for Hangul (HWPX) documents yet. Edit this "
+                "document without track_changes."
+            )
+        changes, failures = loaded.document.apply_some(edits)
+        if not changes:
+            raise text.combine_failures(failures)
+        new_data = loaded.document.to_bytes()
+        if problems := loaded.document.check(new_data):
+            # 우리 코드의 문제다. 깨진 파일을 사용자에게 주지 않는다.
+            logger.error("HWPX 수정본 구조 검사 실패 (%s): %s", source.id, problems)
+            raise EditError(
+                "The edited document failed an internal structure check, so it was not saved. "
+                "This is a problem in the editing tool, not in your edits: tell the user that "
+                "this change could not be made, and do not retry the same edits."
             )
         content, status = None, "processing"
     else:

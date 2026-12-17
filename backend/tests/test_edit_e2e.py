@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from editing_fakes import CONVERSATION, install_tools, source_doc
+from hwpx_fixture import cell, p, r, simple, t, table
 from langgraph.checkpoint.memory import InMemorySaver
 from lxml import etree
 
@@ -13,6 +14,7 @@ from app.api.schemas import ToolStep
 from app.core.config import Settings
 from app.documents.editing import service as editing
 from app.documents.editing.docx import DocxDocument, W
+from app.documents.editing.hwpx import HwpxDocument
 from app.documents.editing.pptx import PptxDocument
 from app.documents.editing.text import Edit
 from app.orchestration import runtime
@@ -451,3 +453,43 @@ async def test_pptx_view_layouts_then_add_and_duplicate_slides(monkeypatch):
     assert revised.slides[-1].layout == "Title Only"
     assert "[p3] (노트) 인사만 짧게." in revised.view(1, 3).text
     assert revised.check(storage.objects[doc.storage_key]) == []
+
+
+HWPX = simple(
+    p(r(t("담당 부서")), style=2),
+    p(r(table([cell(0, 0, p(r(t("전화번호")))), cell(0, 1, p(r(t("044-201-0000"))))]))),
+)
+
+
+async def test_hwpx_view_then_edit_table_cell(monkeypatch):
+    source = source_doc(kind="hwpx", filename="지침.hwpx", mime_type="application/haansofthwpx")
+    session, storage = install_tools(monkeypatch, document_tools, source, HWPX)
+
+    def schedule(*args):
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(None)
+        session.later.append("ready")
+        return future
+
+    monkeypatch.setattr(editing.documents, "schedule_parse", schedule)
+
+    events, _ = await run(
+        monkeypatch,
+        request("view_document_for_edit", {"document_id": str(source.id), "query": "044"}),
+    )
+    viewed = next(e for e in events if isinstance(e, ToolFinished))
+    assert viewed.status == "done"
+    assert "[p4] (표1 1행 2열) 044-201-0000" in viewed.output
+
+    args = {
+        "document_id": str(source.id),
+        "edits": [{"old_text": "0000", "new_text": "1234", "paragraph": "p4"}],
+    }
+    events, _ = await run(monkeypatch, request("edit_document", args))
+    finished = next(e for e in events if isinstance(e, ToolFinished))
+    assert finished.status == "done"
+    assert finished.documents[0]["filename"] == "지침 (수정 2).hwpx"
+    (doc,) = session.added
+    revised = HwpxDocument.from_bytes(storage.objects[doc.storage_key])
+    assert revised.view(4, 1).text == "[p4] (표1 1행 2열) 044-201-1234"
+    assert storage.objects[source.storage_key] == HWPX

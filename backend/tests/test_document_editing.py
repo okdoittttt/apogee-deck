@@ -7,9 +7,11 @@ from pathlib import Path
 
 import pytest
 from editing_fakes import CONVERSATION, USER, FakeSession, FakeStorage, source_doc
+from hwpx_fixture import cell, p, r, simple, t, table
 
 from app.documents.editing import service as editing_service
 from app.documents.editing.docx import DocxDocument
+from app.documents.editing.hwpx import HwpxDocument
 from app.documents.editing.pptx import PptxDocument
 from app.documents.editing.service import (
     FILENAME_LIMIT,
@@ -120,9 +122,15 @@ async def test_not_found(document_id):
         )
 
 
-@pytest.mark.parametrize("kind", ["pdf", "xlsx", "hwp"])
+@pytest.mark.parametrize("kind", ["pdf", "xlsx"])
 async def test_unsupported_kind(kind):
     with pytest.raises(EditError, match=f"Editing {kind.upper()} documents is not supported"):
+        await revise(source_doc(kind=kind), b"x", [Edit("x", "y")])
+
+
+@pytest.mark.parametrize("kind", ["hwp", "hwpml"])
+async def test_old_hangul_files_ask_for_hwpx(kind):
+    with pytest.raises(EditError, match="save it as HWPX"):
         await revise(source_doc(kind=kind), b"x", [Edit("x", "y")])
 
 
@@ -379,3 +387,56 @@ async def test_pptx_broken_result_is_not_saved(monkeypatch):
     monkeypatch.setattr(PptxDocument, "check", lambda self, saved: ["ppt/x.xml is broken"])
     with pytest.raises(EditError, match="failed an internal structure check"):
         await revise_pptx([Edit("다음 단계", "앞으로")])
+
+
+# --- HWPX ----------------------------------------------------------------------------------------
+
+HWPX = simple(
+    p(r(t("사업 개요"))),
+    p(r(table([cell(0, 0, p(r(t("담당과")))), cell(0, 1, p(r(t("축산과"))))]))),
+)
+HWPX_MIME = "application/haansofthwpx"
+
+
+async def revise_hwpx(edits, *, track_changes=None):
+    source = source_doc(kind="hwpx", filename="지침.hwpx", mime_type=HWPX_MIME)
+    storage = FakeStorage({source.storage_key: HWPX})
+    session = FakeSession(source, later=["ready"])
+    revision = await create_revision(
+        session,
+        storage,
+        document_id=str(source.id),
+        conversation_id=str(CONVERSATION),
+        edits=edits,
+        max_bytes=10_000_000,
+        parse_wait=5.0,
+        track_changes=track_changes,
+    )
+    return revision, session, storage
+
+
+async def test_hwpx_revision_is_parsed_like_an_upload(monkeypatch):
+    calls = fake_parse(monkeypatch)
+    revision, session, storage = await revise_hwpx(
+        [Edit("축산과", "축산환경과"), Edit("없는 글자", "x")]
+    )
+    (doc,) = session.added
+    assert doc.filename == "지침 (수정 2).hwpx"
+    saved = storage.objects[doc.storage_key]
+    assert "[p4] (표1 1행 2열) 축산환경과" in HwpxDocument.from_bytes(saved).view(1, 99).text
+    assert calls == [(doc.id, saved, "hwpx", doc.filename)]
+    assert (revision.changes[0].line, revision.changes[0].note) == (4, "표1 1행 2열")
+    assert len(revision.failures) == 1 and "not found" in revision.failures[0]
+
+
+async def test_hwpx_track_changes_is_refused(monkeypatch):
+    fake_parse(monkeypatch)
+    with pytest.raises(EditError, match="Tracked changes are not available for Hangul"):
+        await revise_hwpx([Edit("사업", "과제")], track_changes=True)
+
+
+async def test_hwpx_broken_result_is_not_saved(monkeypatch):
+    fake_parse(monkeypatch)
+    monkeypatch.setattr(HwpxDocument, "check", lambda self, saved: ["Contents/x.xml is broken"])
+    with pytest.raises(EditError, match="failed an internal structure check"):
+        await revise_hwpx([Edit("사업", "과제")])

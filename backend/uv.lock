@@ -72,6 +72,7 @@ dev = [
     { name = "import-linter" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
+    { name = "python-hwpx" },
     { name = "ruff" },
 ]
 
@@ -115,6 +116,7 @@ dev = [
     { name = "import-linter", specifier = ">=2.15" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-asyncio", specifier = ">=1.5.0" },
+    { name = "python-hwpx", specifier = "==7.1.0" },
     { name = "ruff", specifier = ">=0.6" },
 ]
 
@@ -2456,6 +2458,18 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/74/26/2fbeedb218a787a5eea551c7532cac4e009f83d689dd2faa0d0353473f86/python_dotenv-1.2.4.tar.gz", hash = "sha256:f0d53e69935a851c0dcc78f3ab7aaccd8cabef0b92382b576b824212902873c0", size = 60824, upload-time = "2026-10-01T05:36:10Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/60/d1/38f3a3405989a89ac18390803e70c6ad7c7760da4f9b83cbeca0c44a0c72/python_dotenv-1.2.4-py3-none-any.whl", hash = "sha256:42269a8a5b3fd54ffa6f3d84b18abed50064717576b4ecf03dc4a55d8aa04fdc", size = 23266, upload-time = "2026-10-01T05:36:08.633Z" },
+]
+
+[[package]]
+name = "python-hwpx"
+version = "7.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "lxml" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/8b/88/0c4b7a551b3445306771c250420da101eaa343a40f598af9cc82d6e15fc6/python_hwpx-7.1.0.tar.gz", hash = "sha256:1bbb1ae67cb98040f96e60453b3824eee7adb04d99dfde420a9261180ca1522a", size = 1602349, upload-time = "2026-12-03T12:25:04.519Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/af/ef/11f3e7b8815e642437a052af0dc91da1a80fc2c95de26e28c2725512b99a/python_hwpx-7.1.0-py3-none-any.whl", hash = "sha256:6705b211b7f6d338187e7f2b332441483cc39c6fd684c04e259f7e59677aa180", size = 1700333, upload-time = "2026-12-03T12:25:02.774Z" },
 ]
 
 [[package]]

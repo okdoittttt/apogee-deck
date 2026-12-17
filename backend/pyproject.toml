@@ -49,6 +49,7 @@ dev = [
     "ruff>=0.6",
     # 계층 간 import 방향 검사 (make lint, 아래 [tool.importlinter])
     "import-linter>=2.15",
+    "python-hwpx==7.1.0",
 ]
 
 [tool.uv]

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from editing_fakes import CONVERSATION, install_tools, source_doc
+from hwpx_fixture import cell, p, r, simple, t, table
 from langchain_core.messages import ToolMessage
 
 from app.api.schemas import ToolStep
@@ -13,6 +14,7 @@ from app.core.config import Settings
 from app.core.errors import ToolError
 from app.documents.editing import service as editing
 from app.documents.editing.docx import DocxDocument
+from app.documents.editing.hwpx import HwpxDocument
 from app.documents.editing.pptx import PptxDocument
 from app.documents.editing.text import DocumentProperties, Edit
 from app.orchestration.events import StepRecorder, ToolFinished, ToolStarted, tool_documents
@@ -588,3 +590,63 @@ def _done(*args):
     future = asyncio.get_running_loop().create_future()
     future.set_result(None)
     return future
+
+
+# --- HWPX ----------------------------------------------------------------------------------------
+
+HWPX = simple(
+    p(r(t("사업 개요")), style=2),
+    p(r(t("담당 부서에 문의한다."))),
+    p(r(table([cell(0, 0, p(r(t("담당과")))), cell(0, 1, p(r()))]))),
+)
+
+
+def install_hwpx(monkeypatch):
+    source = source_doc(kind="hwpx", filename="지침.hwpx", mime_type="application/haansofthwpx")
+    session, storage = install_tools(monkeypatch, document_tools, source, HWPX)
+    return source, session, storage
+
+
+async def test_view_hwpx_by_paragraph(monkeypatch):
+    source, _, _ = install_hwpx(monkeypatch)
+    tool = document_tools.make_view_document_for_edit(Settings())
+    out = await tool.ainvoke({"document_id": str(source.id)}, config=CONFIG)
+    assert (
+        f"(document_id: {source.id}, HWPX, revision 1)\n(문서 정보: 구역 1개 · 표 1개 · 그림 0개)"
+        in out
+    )
+    assert "Paragraphs 1-5 of 5." in out
+    assert "[p1] (개요 1) 사업 개요\n[p2] 담당 부서에 문의한다.\n[p3] (표1 자리) ￼" in out
+    assert "[p5] (표1 1행 2열) (빈 칸)" in out
+    assert out.endswith(document_tools.HWPX_VIEW_LEGEND)
+
+
+async def test_edit_hwpx_reports_paragraphs_and_cells(monkeypatch):
+    source, session, storage = install_hwpx(monkeypatch)
+    session.later = ["ready"]
+    monkeypatch.setattr(editing.documents, "schedule_parse", _done)
+    tool = document_tools.make_edit_document(Settings())
+    message = await tool.ainvoke(
+        call(
+            "edit_document",
+            {
+                "document_id": str(source.id),
+                "edits": [
+                    {"old_text": "담당 부서", "new_text": "축산정책과"},
+                    {"old_text": "", "new_text": "축산정책과", "paragraph": "p5"},
+                    {"op": "delete_paragraph", "paragraph": "p2"},
+                ],
+            },
+        ),
+        config=CONFIG,
+    )
+    assert "1. paragraph p2: '담당 부서' -> '축산정책과'" in message.content
+    assert "2. paragraph p5: '' -> '축산정책과' (filled empty paragraph p5 (표1 1행 2열))" in (
+        message.content
+    )
+    assert "not available for Hangul (HWPX) documents yet" in message.content
+    assert message.artifact["documents"][0]["kind"] == "hwpx"
+    (doc,) = session.added
+    text = HwpxDocument.from_bytes(storage.objects[doc.storage_key]).view(1, 99).text
+    assert "[p2] 축산정책과에 문의한다." in text
+    assert "[p5] (표1 1행 2열) 축산정책과" in text

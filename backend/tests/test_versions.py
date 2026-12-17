@@ -8,11 +8,13 @@ from types import SimpleNamespace
 import pytest
 from editing_fakes import CONVERSATION, USER, FakeStorage
 from fastapi import HTTPException
+from hwpx_fixture import cell, p, r, simple, t, table
 
 from app.api.routers import documents as documents_router
 from app.documents.editing import versions
 from app.documents.editing.compare import Block, Part, Unit, compare, word_parts
 from app.documents.editing.docx import DocxDocument
+from app.documents.editing.hwpx import HwpxDocument
 from app.documents.editing.pptx import PptxDocument
 from app.documents.editing.text import Edit
 
@@ -366,3 +368,20 @@ async def test_api_changes_includes_pptx_slides(monkeypatch):
     assert [r.model_dump() for r in changes.removed_slides] == [
         {"number": 10, "id": 262, "title": "다음 단계"}
     ]
+
+
+# --- HWPX ----------------------------------------------------------------------------------------
+
+
+async def test_compare_with_previous_hwpx_by_paragraph():
+    v1_data = simple(p(r(t("제목"))), p(r(table([cell(0, 0, p(r(t("가격 100원"))))]))))
+    document = HwpxDocument.from_bytes(v1_data)
+    document.apply_edits([Edit("100원", "200원")])
+    v2_data = document.to_bytes()
+    v1 = version(1, kind="hwpx", data=v1_data)
+    v2 = version(2, v1, kind="hwpx", data=v2_data)
+    storage = FakeStorage({v1.storage_key: v1_data, v2.storage_key: v2_data})
+    result = await versions.compare_with_previous(ChainSession([v1, v2]), storage, v2)
+    assert result.unit == "paragraph"
+    [changed] = [b for b in result.blocks if b.kind == "changed"]
+    assert (changed.label, changed.where) == ("p3", "표1 1행 1열")

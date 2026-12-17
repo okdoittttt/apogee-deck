@@ -232,6 +232,21 @@ PPTX_VIEW_LEGEND = (
 )
 """PPTX 보기 결과 끝에 붙이는 범례."""
 
+HWPX_VIEW_LEGEND = (
+    "[p12] is the paragraph label. A === 구역 2 === line starts a section of the document. The "
+    "labels after it say where the paragraph is: (표1 2행 1열) a table cell, with › for a table "
+    "inside a cell (표1 2행 1열 › 표1 1행 1열) and 1~2행 / 2~3열 for merged cells; (머리글 1) / "
+    "(바닥글 1) a header or footer; (개요 1) and other names are the paragraph style, and (빈 칸) "
+    "an empty table cell. Never include the labels in old_text. (표1 자리) marks the paragraph "
+    f"that holds table 1: its own text cannot be edited, but the cells can. {WALL} marks a "
+    "table, picture, footnote number or other object that cannot be edited; tabs are shown as "
+    f"tab characters and {LINE_BREAK} is a line break inside the paragraph. Paragraphs labeled "
+    "(변경 추적 기록 있음) have tracked changes and cannot be edited. Other empty paragraphs are "
+    "not shown but keep their number: to fill an empty paragraph or cell, set paragraph and "
+    "leave old_text empty."
+)
+"""HWPX 보기 결과 끝에 붙이는 범례."""
+
 
 def _search_footer(view: LineView | ParagraphView, unit: str, query: str) -> str:
     """찾기(``query``) 결과의 머리말과 본문. 맞는 곳이 없으면 없다고만 알린다."""
@@ -277,11 +292,11 @@ def make_view_document_for_edit(settings: Settings) -> BaseTool:
         """Show a document attached to this conversation with line or paragraph numbers.
 
         Use it before editing when the user asks you to change, fix, add to or remove
-        something from an attached TXT, MD, CSV, Word (DOCX) or PowerPoint (PPTX) document, to
-        find the exact
-        text to put in edit_document. Text files are shown by line ("[L12] text"); Word
-        documents are shown by paragraph ("[p12] text"), including table cells, headers and
-        footers. PowerPoint (PPTX) presentations are shown slide by slide with paragraph
+        something from an attached TXT, MD, CSV, Word (DOCX), PowerPoint (PPTX) or Hangul
+        (HWPX) document, to find the exact
+        text to put in edit_document. Text files are shown by line ("[L12] text"); Word and
+        Hangul documents are shown by paragraph ("[p12] text"), including table cells, headers
+        and footers. PowerPoint (PPTX) presentations are shown slide by slide with paragraph
         numbers, including tables and speaker notes.
         The "[L12] " / "[p12] " prefixes are only labels: never include them in
         old_text. Long documents are shown in parts; the result tells you the start value to
@@ -293,8 +308,8 @@ def make_view_document_for_edit(settings: Settings) -> BaseTool:
             document_id: The document_id from the attachment list or from a previous
                 edit_document result.
             config: Run configuration (injected, not visible to the model).
-            start: Line number (text files) or paragraph number (Word documents) to start
-                from (1 for the beginning).
+            start: Line number (text files) or paragraph number (Word, PowerPoint and Hangul
+                documents) to start from (1 for the beginning).
             query: Optional text to find (case is ignored). Only the lines or paragraphs that
                 contain it are shown, with their numbers. Leave it empty to show everything.
             formatting: Word documents only. Set it to true when you need to know which text
@@ -338,6 +353,14 @@ def make_view_document_for_edit(settings: Settings) -> BaseTool:
             if layouts := info.get("layouts"):
                 shown += f" · 레이아웃: {layouts}"
             header += f"\n(문서 정보: {shown})"
+        elif isinstance(loaded, editing.EditableHwpx):
+            view = loaded.document.view(start, limit, max_chars, query=query)
+            unit, legend = "paragraph", f"\n\n{HWPX_VIEW_LEGEND}"
+            info = loaded.document.properties()
+            header += (
+                f"\n(문서 정보: 구역 {info['sections']}개 · 표 {info['tables']}개 · "
+                f"그림 {info['pictures']}개)"
+            )
         else:
             view = numbered_lines(loaded.text, start, limit, max_chars, query=query)
             unit, legend = "line", ""
@@ -591,9 +614,11 @@ class DocumentEdit(BaseModel):
         default="replace",
         description=(
             "What to do. The fields each kind uses are in brackets (? = optional). "
-            "replace (default, the only kind for text files) [old_text, new_text, replace_all?, "
+            "replace (default, the only kind for text files and Hangul documents) [old_text, "
+            "new_text, replace_all?, "
             "paragraph?]: replace old_text with new_text (old_text disappears: to add a line or "
-            "item next to it, use insert_paragraph instead); in Word and PowerPoint documents, an "
+            "item next to it, use insert_paragraph instead); in Word, PowerPoint and Hangul "
+            "documents, an "
             "empty old_text with paragraph fills that empty paragraph (such as an empty table "
             "cell or placeholder). PowerPoint presentations also take merge, insert_paragraph, "
             "delete_paragraph (each within the same text box), set_style with a bullet level "
@@ -666,7 +691,8 @@ class DocumentEdit(BaseModel):
     paragraph: str | None = Field(
         default=None,
         description=(
-            'Word and PowerPoint documents: a paragraph label from the view, such as "p12". With '
+            "Word, PowerPoint and Hangul documents: a paragraph label from the view, such as "
+            '"p12". With '
             "replace, comment and format it only narrows the search. Labels always mean the "
             "numbers shown in the view before this call, even after earlier edits in the same "
             "call split or remove paragraphs or slides."
@@ -838,7 +864,7 @@ def _format_revision(revision: editing.Revision) -> str:
             "accept or reject each one in Word, and the view shows them as {+ +} / {- -}."
         )
     lines.append("Changes:")
-    docx = revision.kind in ("docx", "pptx")  # 문단 번호로 본다
+    docx = revision.kind in ("docx", "pptx", "hwpx")  # 문단 번호로 본다
     for change in revision.changes:
         if change.kind != "replace":
             lines.append(f"{change.index}. {change.note}")
@@ -913,9 +939,12 @@ def make_edit_document(settings: Settings) -> BaseTool:
         config: RunnableConfig,
         track_changes: bool | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        """Edit a TXT, MD, CSV, Word (DOCX) or PowerPoint (PPTX) document in this conversation.
+        """Edit a TXT, MD, CSV, Word (DOCX), PowerPoint (PPTX) or Hangul (HWPX) document here.
 
-        Text files are changed by replacing text. PowerPoint presentations keep their
+        Text files are changed by replacing text. Hangul (HWPX) documents keep their formatting
+        and layout, and only text can be replaced so far (in paragraphs, table cells, headers
+        and footers, including filling an empty cell); other kinds of edits are not available
+        for them yet. PowerPoint presentations keep their
         formatting and layout: you can change the text of slides, tables and speaker notes,
         add, delete, merge or re-level paragraphs inside a text box, add slides (from a layout,
         or drawn like create_presentation with slide_spec: tables, numbers, cards, steps …),
@@ -931,7 +960,8 @@ def make_edit_document(settings: Settings) -> BaseTool:
         which the user can download, and returns its new document_id. Put all the changes
         the user asked for into one call (one call makes one new version). Look at the
         document first (view_document_for_edit, or the attached text) and copy old_text
-        exactly; for Word and PowerPoint documents always use view_document_for_edit, because
+        exactly; for Word, PowerPoint and Hangul documents always use view_document_for_edit,
+        because
         the attached
         text is a converted copy that does not match the file exactly. Edits are applied in
         order. An edit that cannot be applied is skipped and the result explains why, while
