@@ -1,11 +1,12 @@
 # 문서 수정과 생성
 
-> 에이전트가 대화에 첨부된 TXT·MD·CSV·Word(DOCX) 문서를 고쳐 수정본을 만들거나, 새 TXT·MD·CSV 문서를 만들어 답변 아래 파일 칩으로 돌려줍니다.
+> 에이전트가 대화에 첨부된 TXT·MD·CSV·Word(DOCX)·PowerPoint(PPTX)·한글(HWPX) 문서를 고쳐 수정본을 만들거나, 새 TXT·MD·CSV 문서를 만들어 답변 아래 파일 칩으로 돌려줍니다.
 > 원본은 바꾸지 않습니다.
 > 관련 코드: `backend/app/documents/editing/`, `backend/app/tools/documents.py`, `backend/app/orchestration/events.py`,
 > `frontend/src/components/EditedFiles.tsx`, `frontend/src/components/EditedDocumentPanel.tsx`
 > 설계 기록: [`works/00.document-editing.md`](../../works/00.document-editing.md), [`works/01.text-formats.md`](../../works/01.text-formats.md),
-> [`works/02.docx.md`](../../works/02.docx.md), [`works/02.docx-advencement.md`](../../works/02.docx-advencement.md)
+> [`works/02.docx.md`](../../works/02.docx.md), [`works/02.docx-advencement.md`](../../works/02.docx-advencement.md),
+> [`works/05.hwpx.md`](../../works/05.hwpx.md) (한글)
 
 올리기·파싱·읽기는 [첨부 문서](documents.md)를, 도구가 한 턴 안에서 도는 흐름은 [한 턴의 흐름](chat-turn.md)을 보세요.
 
@@ -27,7 +28,12 @@ flowchart LR
     user --> edit & create & chip & again & panel & restore
 ```
 
-- 고칠 수 있는 형식: TXT, MD, CSV, Word(DOCX). 다른 형식(PDF, Excel, PowerPoint, 한글)은 에이전트가 아직 못 고친다고 답합니다.
+- 고칠 수 있는 형식: TXT, MD, CSV, Word(DOCX), PowerPoint(PPTX), 한글(HWPX). 다른 형식(PDF, Excel)은 에이전트가 아직 못 고친다고 답합니다.
+  옛 한글 형식(HWP)은 한글에서 HWPX 로 저장해 다시 올려 달라고 답합니다 (HWP → HWPX 자동 변환은 아직 없음).
+- 한글(HWPX) 문서는 서식과 배치를 지키며 **글자 바꾸기**만 합니다: 본문, 표 칸(중첩 표 포함, `표1 2행 1열 › 표1 1행 1열` 처럼 경로로 표시),
+  머리글·바닥글, 누름틀 안 글자, 빈 문단·빈 칸 채우기. 고친 문단의 줄 배치 캐시만 지워 한글이 열 때 그 문단만 다시 배치합니다.
+  문단·표 구조 바꾸기, 서식, 변경 추적은 아직 없고, 변경 추적 기록이 있는 문단과 표를 품은 문단의 글자는 고치지 않습니다.
+  쪽을 넘지 못하는 표의 글자가 크게 늘면 한글에서 확인하라고 알립니다.
 - Word 문서는 서식(굵게, 색, 표, 그림, 머리글)을 지키며 고칩니다. 글자 바꾸기 말고도 문단 나누기·합치기·넣기·지우기·옮기기,
   제목 단위(섹션) 옮기기·지우기, 표 행·열 넣기·지우기(세로·가로 병합 표 포함), 표 만들기·지우기, 빈 표 칸 채우기, 문단 안 줄바꿈,
   문단을 제목·본문·번호 목록·글머리표 목록으로 바꾸기(새 목록 시작 포함), Markdown 으로 쓴 제목·목록·표 넣기, 글 ↔ 표 바꾸기,
@@ -48,6 +54,7 @@ flowchart LR
 - 고칠 때마다 새 버전이 생깁니다: `보고서.md` → `보고서 (수정 2).md` → `보고서 (수정 3).md`. 원본은 그대로 남습니다.
 - 새로 만든 문서의 칩에는 "새 문서", 수정본의 칩에는 "수정본 v2" 가 붙습니다. 칩을 누르면 오른쪽 패널이 열립니다.
   - **미리보기**: Word 는 브라우저에서 그리고(`docx-preview`, 실제 Word 와 조금 다를 수 있음), TXT 는 글자, MD 는 Markdown, CSV 는 표로 보여 줍니다.
+    한글(HWPX)은 미리보기 대신 내려받아 한글에서 열라는 안내를 보여 줍니다.
   - **변경이력**: 직전 버전과 문단(줄) 단위로 맞추고 바뀐 문단 안은 낱말 단위로, 지운 글자는 빨간 취소선, 넣은 글자는 초록으로 보여 줍니다. 서식만 바뀐 곳은 글자가 같아 나오지 않습니다.
   - **버전**: 원본부터 최신까지 목록, 버전마다 보기·다운로드, "이 버전으로 되돌리기"(그 버전을 복사한 새 수정본을 최신 뒤에 붙임, 예전 버전은 남김).
 - 칩은 실행 단계(`messages.steps`)에 저장되어 새로고침해도 남습니다.
