@@ -243,7 +243,8 @@ HWPX_VIEW_LEGEND = (
     f"tab characters and {LINE_BREAK} is a line break inside the paragraph. Paragraphs labeled "
     "(변경 추적 기록 있음) have tracked changes and cannot be edited. Other empty paragraphs are "
     "not shown but keep their number: to fill an empty paragraph or cell, set paragraph and "
-    "leave old_text empty."
+    "leave old_text empty, or fill a form cell by its label with fill_cell. List marks such "
+    "as ○, - or 1. are typed text: write them in new_text when you insert a paragraph."
 )
 """HWPX 보기 결과 끝에 붙이는 범례."""
 
@@ -577,6 +578,7 @@ class DocumentEdit(BaseModel):
 
     op: Literal[
         "replace",
+        "fill_cell",
         "merge",
         "insert_paragraph",
         "delete_paragraph",
@@ -614,15 +616,19 @@ class DocumentEdit(BaseModel):
         default="replace",
         description=(
             "What to do. The fields each kind uses are in brackets (? = optional). "
-            "replace (default, the only kind for text files and Hangul documents) [old_text, "
-            "new_text, replace_all?, "
+            "replace (default, the only kind for text files) [old_text, new_text, replace_all?, "
             "paragraph?]: replace old_text with new_text (old_text disappears: to add a line or "
             "item next to it, use insert_paragraph instead); in Word, PowerPoint and Hangul "
             "documents, an "
             "empty old_text with paragraph fills that empty paragraph (such as an empty table "
             "cell or placeholder). PowerPoint presentations also take merge, insert_paragraph, "
             "delete_paragraph (each within the same text box), set_style with a bullet level "
-            'such as "수준 2" as style, and the slide kinds below; the other kinds are for Word '
+            'such as "수준 2" as style, and the slide kinds below. Hangul documents also take '
+            'fill_cell [target (a form label such as "성명"), new_text, paragraph? (any '
+            "paragraph of that table)]: writes new_text into the table cell right of the cell "
+            "with that label (below it when the label is in the last column), replacing what "
+            "was there; insert_paragraph, delete_paragraph and move_paragraph [paragraph, "
+            "position, target]; insert_row and delete_row. The other kinds are for Word "
             "documents only. "
             "Slides (PowerPoint only; slide is the slide number in the view): add_slide [layout, "
             "slide? (default: at the end), position?, new_text? (first line: the title, other "
@@ -733,7 +739,9 @@ class DocumentEdit(BaseModel):
             "whole_section, after a heading means after that heading's whole section. "
             'move_slide: the slide number to move next to, such as "5". delete_shape: the '
             'shape name, such as "설명 상자". '
-            'edit_image: the image to put in place of image ("g3" or "img:…").'
+            'edit_image: the image to put in place of image ("g3" or "img:…"). fill_cell '
+            '(Hangul): the label text of the cell next to the cell to fill, such as "성명" '
+            "(spaces and a trailing colon do not matter)."
         ),
     )
     style: str | None = Field(
@@ -882,7 +890,9 @@ def _format_revision(revision: editing.Revision) -> str:
                 "the user wanted those changed"
             )
         lines.append(f"{line} ({'; '.join(notes)})" if notes else line)
-    restructured = any(c.kind != "replace" or "split" in c.note for c in revision.changes)
+    restructured = any(
+        c.kind not in ("replace", "fill_cell") or "split" in c.note for c in revision.changes
+    )
     if any(c.kind in SLIDE_OPS for c in revision.changes):
         lines.append(
             "Slide and paragraph numbers changed in the new version: call "
@@ -942,9 +952,10 @@ def make_edit_document(settings: Settings) -> BaseTool:
         """Edit a TXT, MD, CSV, Word (DOCX), PowerPoint (PPTX) or Hangul (HWPX) document here.
 
         Text files are changed by replacing text. Hangul (HWPX) documents keep their formatting
-        and layout, and only text can be replaced so far (in paragraphs, table cells, headers
-        and footers, including filling an empty cell); other kinds of edits are not available
-        for them yet. PowerPoint presentations keep their
+        and layout: you can replace text (in paragraphs, table cells, headers and footers,
+        including filling an empty cell), fill a form cell by its label (fill_cell), insert,
+        delete and move paragraphs, and insert and delete table rows; new paragraphs and rows
+        copy the look of their neighbours. PowerPoint presentations keep their
         formatting and layout: you can change the text of slides, tables and speaker notes,
         add, delete, merge or re-level paragraphs inside a text box, add slides (from a layout,
         or drawn like create_presentation with slide_spec: tables, numbers, cards, steps …),

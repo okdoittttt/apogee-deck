@@ -214,7 +214,7 @@ def test_raw_newline_in_old_text_matches_a_line_break():
 
 def test_new_paragraphs_cannot_be_made_with_newlines():
     data = simple(p(r(t("한 문단"))))
-    with pytest.raises(EditError, match="cannot be\\s+split yet"):
+    with pytest.raises(EditError, match="insert_paragraph"):
         edit(data, Edit("한 문단", "첫 문단\n둘째 문단"))
 
 
@@ -263,7 +263,7 @@ def test_control_characters_and_objects_cannot_be_inserted():
 def test_other_ops_are_not_available_yet():
     data = simple(p(r(t("글"))))
     with pytest.raises(EditError, match="not available for Hangul"):
-        edit(data, Edit(op="insert_paragraph", new_text="새", paragraph="p1"))
+        edit(data, Edit(op="merge", paragraph="p1"))
 
 
 def test_failed_edit_is_skipped_and_others_are_kept():
@@ -428,5 +428,13 @@ def test_temporary_marker_left_in_a_section_is_a_problem():
     assert problems == ["Contents/section0.xml still has a temporary editing attribute (okdoit-…)"]
 
 
-def test_ops_list_is_replace_only():
-    assert hwpx.HWPX_OPS == ("replace",)
+def test_ops_list():
+    assert hwpx.HWPX_OPS == (
+        "replace",
+        "fill_cell",
+        "insert_paragraph",
+        "delete_paragraph",
+        "move_paragraph",
+        "insert_row",
+        "delete_row",
+    )

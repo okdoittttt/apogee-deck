@@ -634,7 +634,7 @@ async def test_edit_hwpx_reports_paragraphs_and_cells(monkeypatch):
                 "edits": [
                     {"old_text": "담당 부서", "new_text": "축산정책과"},
                     {"old_text": "", "new_text": "축산정책과", "paragraph": "p5"},
-                    {"op": "delete_paragraph", "paragraph": "p2"},
+                    {"op": "merge", "paragraph": "p2"},
                 ],
             },
         ),
@@ -650,3 +650,30 @@ async def test_edit_hwpx_reports_paragraphs_and_cells(monkeypatch):
     text = HwpxDocument.from_bytes(storage.objects[doc.storage_key]).view(1, 99).text
     assert "[p2] 축산정책과에 문의한다." in text
     assert "[p5] (표1 1행 2열) 축산정책과" in text
+
+
+async def test_edit_hwpx_fills_by_label_and_inserts(monkeypatch):
+    source, session, storage = install_hwpx(monkeypatch)
+    session.later = ["ready"]
+    monkeypatch.setattr(editing.documents, "schedule_parse", _done)
+    tool = document_tools.make_edit_document(Settings())
+    message = await tool.ainvoke(
+        call(
+            "edit_document",
+            {
+                "document_id": str(source.id),
+                "edits": [
+                    {"op": "fill_cell", "target": "담당과", "new_text": "축산정책과"},
+                    {"op": "insert_paragraph", "paragraph": "p2", "new_text": "전화로도 된다."},
+                ],
+            },
+        ),
+        config=CONFIG,
+    )
+    assert "1. filled the cell next to '담당과', p5 (표1 1행 2열): '축산정책과'" in message.content
+    assert "2. inserted a paragraph after p2: '전화로도 된다.'" in message.content
+    assert "Paragraph numbers changed in the new version" in message.content
+    (doc,) = session.added
+    text = HwpxDocument.from_bytes(storage.objects[doc.storage_key]).view(1, 99).text
+    assert "[p2] 담당 부서에 문의한다.\n[p3] 전화로도 된다." in text
+    assert "[p6] (표1 1행 2열) 축산정책과" in text

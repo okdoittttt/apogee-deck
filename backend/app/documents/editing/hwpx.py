@@ -7,10 +7,15 @@
   문단은 모든 본문 뒤에 온다.
 - 표 칸 위치는 경로로 쓴다 (``표1 2행 1열 › 표1 1행 2열``). 행·열은 파일에 적힌 칸 주소(``hp:cellAddr``)를 쓰고,
   합친 칸은 범위(``1~2행``)로 쓴다. 바깥 표 번호는 본문(또는 머리글 하나) 안에서, 중첩 표 번호는 그 칸 안에서 센다.
-- 지금은 글자 바꾸기(``replace``)와 빈 문단 채우기만 한다. 문단·표 구조와 서식은 바꾸지 않는다.
+- 할 수 있는 수정 (``HWPX_OPS``): 글자 바꾸기(``replace``, 빈 문단 채우기 포함), 이름표 옆 칸 채우기
+  (``fill_cell``), 문단 넣기·지우기·옮기기, 표 행 넣기·지우기 (설계 ``works/hwpx/05-structure.md``).
+  글자 서식은 바꾸지 않는다. 새 문단·칸은 이웃 문단·칸의 모양 번호를 그대로 쓴다.
+- 한 호출 안의 문단 번호는 호출을 시작할 때의 번호다. 시작할 때 문단마다 임시 속성으로 번호를 달아 두고
+  (``okdoit-paragraph``), 끝나면 지운다. 앞 수정이 문단을 넣거나 지워도 같은 문단을 찾는다.
 
 글자를 고친 문단은 줄 배치 캐시(``hp:linesegarray``)를 지운다. 한글은 캐시가 없는 문단을 열 때 다시 배치한다.
 캐시를 남기면 글자가 겹치거나 "손상된 문서" 로 거부되고, 구역 전체를 지우면 안 고친 쪽까지 다시 배치된다.
+새로 넣거나 옮긴 문단, 새 행의 칸 문단에도 캐시를 두지 않는다.
 
 저장(``to_bytes``)은 고친 구역만 다시 쓰고 나머지 ZIP 항목은 원래 바이트 그대로 복사한다 (``package``).
 오류 메시지는 에이전트(LLM)에게 도구 결과로 그대로 전달되므로 영어로 쓴다.
@@ -19,6 +24,7 @@
 import posixpath
 import re
 from collections.abc import Hashable, Iterator, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 
 from lxml import etree
@@ -26,6 +32,7 @@ from lxml import etree
 from app.documents.editing import diff, package
 from app.documents.editing.docx import LINE_BREAK, WALL, ParagraphView
 from app.documents.editing.text import (
+    SNIPPET_CHARS,
     Change,
     Edit,
     EditError,
@@ -62,8 +69,22 @@ _OCF = "urn:oasis:names:tc:opendocument:xmlns:container"
 _PACKAGE_MEDIA = "application/hwpml-package+xml"
 _DEFAULT_HPF = "Contents/content.hpf"
 
-HWPX_OPS = ("replace",)
+HWPX_OPS = (
+    "replace",
+    "fill_cell",
+    "insert_paragraph",
+    "delete_paragraph",
+    "move_paragraph",
+    "insert_row",
+    "delete_row",
+)
 """한글 문서에서 지금 할 수 있는 수정 종류."""
+
+_MARK = "okdoit-paragraph"
+"""호출을 시작할 때의 문단 번호를 다는 임시 속성 (저장 전에 지운다)."""
+_TABLE_MARK = "okdoit-table"
+"""호출을 시작할 때의 표 순서를 다는 임시 속성 (넘침 알림이 같은 표를 비교하도록)."""
+_TEMPORARY = (_MARK, _TABLE_MARK)
 
 NBSP = "\u00a0"
 """묶음 빈칸(``hp:nbSpace``)을 보기에서 나타내는 글자."""
@@ -366,6 +387,25 @@ class _Place:
         return " · ".join(parts) or None
 
 
+@dataclass(frozen=True)
+class _Cell:
+    """표 칸 하나의 격자 자리 (0부터).
+
+    Attributes:
+        element: ``hp:tc``.
+        row: 시작 행.
+        col: 시작 열.
+        rows: 합친 행 수.
+        cols: 합친 열 수.
+    """
+
+    element: etree._Element
+    row: int
+    col: int
+    rows: int
+    cols: int
+
+
 _Found = tuple[etree._Element, str, _Place, bool, list[str]]
 """훑은 문단: ``(문단, 구역 ZIP 이름, 자리, 빈 칸 첫 문단인지, 문단에 든 표 이름들)``."""
 
@@ -401,6 +441,7 @@ class HwpxDocument:
         self._dirty: set[str] = set()
         self._paragraphs: list[Paragraph] | None = None
         self._styles: list[str] | None = None
+        self._marked_total = 0  # 호출을 시작할 때의 문단 수 (``_mark``). 호출 밖이면 0
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "HwpxDocument":
@@ -652,9 +693,9 @@ class HwpxDocument:
     def apply_some(self, edits: Sequence[Edit]) -> tuple[list[Change], list[EditError]]:
         """수정을 순서대로 적용하고, 적용할 수 없는 수정은 그 수정만 되돌리고 건너뛴다.
 
-        문단 번호(``paragraph``)는 이 호출을 시작할 때의 번호다 (이번 단계에서는 문단 수가 바뀌지 않는다).
-        ``old_text`` 는 앞 수정을 적용한 글자에서 찾는다. 쪽을 넘지 못하는 표의 글자가 크게 늘면 그 수정의 요약에
-        알림을 붙인다.
+        문단 번호(``paragraph``·``target``)는 이 호출을 시작할 때의 번호다. 앞 수정이 문단을 넣거나 지우거나
+        옮겨도 같은 문단을 가리킨다. ``old_text`` 는 앞 수정을 적용한 글자에서 찾는다. 쪽을 넘지 못하는 표의
+        글자가 크게 늘면 그 수정의 요약에 알림을 붙인다.
 
         Args:
             edits: 적용할 수정 (1개 이상).
@@ -667,19 +708,23 @@ class HwpxDocument:
         """
         if not edits:
             raise EditError("No edits were given.")
-        baseline = self._table_sizes()
-        warned: set[str] = set()
-        changes: list[Change] = []
-        failures: list[EditError] = []
-        for index, edit in enumerate(edits, 1):
-            snapshot = self._snapshot()
-            try:
-                change = self._dispatch(index, edit)
-            except EditError as exc:
-                self._restore(snapshot)
-                failures.append(exc)
-                continue
-            changes.append(self._overflow(change, baseline, warned))
+        self._mark()
+        try:
+            baseline = self._table_sizes()
+            warned: set[str] = set()
+            changes: list[Change] = []
+            failures: list[EditError] = []
+            for index, edit in enumerate(edits, 1):
+                snapshot = self._snapshot()
+                try:
+                    change = self._dispatch(index, edit)
+                except EditError as exc:
+                    self._restore(snapshot)
+                    failures.append(exc)
+                    continue
+                changes.append(self._overflow(change, baseline, warned))
+        finally:
+            self._unmark()
         return changes, failures
 
     def apply_edits(self, edits: Sequence[Edit]) -> list[Change]:
@@ -698,6 +743,7 @@ class HwpxDocument:
         changes, failures = self.apply_some(edits)
         if failures:
             self._restore(snapshot)
+            self._unmark()
             raise failures[0]
         return changes
 
@@ -721,32 +767,76 @@ class HwpxDocument:
         self._paragraphs = None
         self._styles = None
 
-    def _dispatch(self, index: int, edit: Edit) -> Change:
-        if edit.op == "replace":
-            return self._replace(index, edit)
-        raise EditError(
-            f"Edit {index}: op {edit.op!r} is not available for Hangul (HWPX) documents yet. "
-            "Only text can be replaced (op replace), including filling an empty paragraph or "
-            "table cell.",
-            index,
-        )
+    def _mark(self) -> None:
+        """문단과 표에 지금 번호를 임시 속성으로 단다. 앞 수정이 구조를 바꿔도 원래 것을 찾는다."""
+        self._unmark()
+        for paragraph in self.paragraphs:
+            paragraph.element.set(_MARK, str(paragraph.number))
+        self._marked_total = len(self.paragraphs)
+        count = 0
+        for part in self._sections:
+            for element in self._root(part).iter():
+                if _is(element, "tbl"):
+                    count += 1
+                    element.set(_TABLE_MARK, str(count))
 
-    def _paragraph(self, index: int, ref: str | None) -> Paragraph:
-        """수정의 문단 번호(``"p12"``)가 가리키는 문단."""
-        if not ref or not ref.strip():
-            raise EditError(f'Edit {index}: paragraph is required (for example "p12").', index)
-        match = _PARAGRAPH_REF.fullmatch(ref.strip())
-        if not match:
-            raise EditError(f'Edit {index}: paragraph must look like "p12".', index)
-        number = int(match.group(1))
-        paragraphs = self.paragraphs
-        if not 1 <= number <= len(paragraphs):
+    def _unmark(self) -> None:
+        """임시 속성을 모두 지운다 (저장할 XML 에 남지 않게)."""
+        for root in self._roots.values():
+            for element in root.iter():
+                if isinstance(element.tag, str):
+                    for name in _TEMPORARY:
+                        element.attrib.pop(name, None)
+        self._marked_total = 0
+
+    def _number(self, paragraph: Paragraph) -> int:
+        """문단의 (호출을 시작할 때의) 번호. 이번 호출에서 새로 생긴 문단이면 지금 번호."""
+        mark = paragraph.element.get(_MARK)
+        return int(mark) if mark is not None else paragraph.number
+
+    def _dispatch(self, index: int, edit: Edit) -> Change:
+        handlers = {
+            "replace": self._replace,
+            "fill_cell": self._fill_cell,
+            "insert_paragraph": self._insert_paragraph,
+            "delete_paragraph": self._delete_paragraph,
+            "move_paragraph": self._move_paragraph,
+            "insert_row": self._insert_row,
+            "delete_row": self._delete_row,
+        }
+        handler = handlers.get(edit.op)
+        if handler is None:
             raise EditError(
-                f"Edit {index}: paragraph p{number} does not exist "
-                f"(the document has p1 to p{len(paragraphs)}).",
+                f"Edit {index}: op {edit.op!r} is not available for Hangul (HWPX) documents yet. "
+                f"Use one of: {', '.join(HWPX_OPS)}.",
                 index,
             )
-        return paragraphs[number - 1]
+        return handler(index, edit)
+
+    def _paragraph(self, index: int, ref: str | None, name: str = "paragraph") -> Paragraph:
+        """수정의 문단 번호(``"p12"``)가 가리키는 문단. 번호는 호출을 시작할 때의 번호다."""
+        if not ref or not ref.strip():
+            raise EditError(f'Edit {index}: {name} is required (for example "p12").', index)
+        match = _PARAGRAPH_REF.fullmatch(ref.strip())
+        if not match:
+            raise EditError(f'Edit {index}: {name} must look like "p12".', index)
+        number = int(match.group(1))
+        paragraphs = self.paragraphs
+        total = self._marked_total or len(paragraphs)
+        if not 1 <= number <= total:
+            raise EditError(
+                f"Edit {index}: paragraph p{number} does not exist "
+                f"(the document has p1 to p{total}).",
+                index,
+            )
+        if not self._marked_total:
+            return paragraphs[number - 1]
+        for paragraph in paragraphs:
+            if paragraph.element.get(_MARK) == str(number):
+                return paragraph
+        raise EditError(
+            f"Edit {index}: paragraph p{number} was removed by an earlier edit in this call.", index
+        )
 
     def _changed(self, paragraph: Paragraph) -> None:
         """문단을 고친 뒤: 구역을 다시 쓸 목록에 넣고, 문단 목록(보기 글자)을 다시 만들게 한다."""
@@ -789,17 +879,20 @@ class HwpxDocument:
             )
         in_urls: list[int] = []
         if edit.replace_all and not targets_url(old):
-            in_urls = [p.number for p, s in hits if in_url(url_spans(p.text), s, s + len(old))]
+            in_urls = [
+                self._number(p) for p, s in hits if in_url(url_spans(p.text), s, s + len(old))
+            ]
         by_paragraph: dict[int, tuple[Paragraph, list[int]]] = {}
         for paragraph, start in hits:
-            _check_editable(index, paragraph)
+            _check_editable(index, paragraph, self._number(paragraph))
             _, starts = by_paragraph.setdefault(paragraph.number, (paragraph, []))
             if not starts or start >= starts[-1] + len(old):  # replace_all 은 겹치지 않게
                 starts.append(start)
         first = hits[0][0]
         lost, count, places = 0, 0, []
         for paragraph, starts in by_paragraph.values():
-            editor = _Editor(paragraph.element, index, paragraph.number)
+            number = self._number(paragraph)
+            editor = _Editor(paragraph.element, index, number)
             for start in starts:
                 span = editor.glyphs[start : start + len(old)]
                 lost += diff.lost_formatting(
@@ -811,7 +904,7 @@ class HwpxDocument:
             editor.commit()
             self._changed(paragraph)
             count += len(starts)
-            places.extend([paragraph.number] * len(starts))
+            places.extend([number] * len(starts))
         notes = [first.location] if len(by_paragraph) == 1 and first.location else []
         if lost:
             notes.append(
@@ -822,7 +915,7 @@ class HwpxDocument:
         before, after = snippets(old, new)
         return Change(
             index,
-            first.number,
+            self._number(first),
             count,
             before,
             after,
@@ -852,43 +945,48 @@ class HwpxDocument:
 
     def _fill(self, index: int, paragraph: Paragraph, new: str) -> Change:
         """빈 문단(빈 표 칸 포함)에 글자를 넣는다. 서식은 그 문단의 마지막 run 을 따른다."""
+        number = self._number(paragraph)
         if paragraph.text:
             raise EditError(
-                f"Edit {index}: old_text is empty, but paragraph p{paragraph.number} is not empty. "
+                f"Edit {index}: old_text is empty, but paragraph p{number} is not empty. "
                 "Put the text to change in old_text.",
                 index,
             )
-        _check_editable(index, paragraph)
+        _check_editable(index, paragraph, number)
         _check_new_text(index, new)
-        editor = _Editor(paragraph.element, index, paragraph.number)
+        editor = _Editor(paragraph.element, index, number)
         editor.fill(new)
         editor.commit()
         self._changed(paragraph)
         where = f" ({paragraph.location})" if paragraph.location else ""
-        note = f"filled empty paragraph p{paragraph.number}{where}"
-        return Change(index, paragraph.number, 1, "", snippets("", new)[1], note=note)
+        note = f"filled empty paragraph p{number}{where}"
+        return Change(index, number, 1, "", snippets("", new)[1], note=note)
 
     def _table_sizes(self) -> dict[str, int]:
-        """쪽을 넘지 못하는 표마다 지금 글자 수 (넘침 알림의 기준)."""
+        """쪽을 넘지 못하는 표마다 지금 글자 수 (넘침 알림의 기준). 열쇠는 표의 임시 번호(``_TABLE_MARK``)."""
         sizes: dict[str, int] = {}
         for paragraph in self.paragraphs:
-            if paragraph.rigid and paragraph.table is not None:
-                sizes[paragraph.table] = sizes.get(paragraph.table, 0) + len(paragraph.text)
+            key = _table_key(paragraph.element) if paragraph.rigid else None
+            if key is not None:
+                sizes[key] = sizes.get(key, 0) + len(paragraph.text)
         return sizes
 
     def _overflow(self, change: Change, baseline: dict[str, int], warned: set[str]) -> Change:
         """바꾼 문단이 든 표가 쪽을 넘지 못하는 표이고 글자가 크게 늘었으면 요약에 알림을 붙인다."""
         sizes = self._table_sizes()
+        by_mark = {p.element.get(_MARK): p for p in self.paragraphs}
         grown = []
         for number in dict.fromkeys(change.places or (change.line,)):
-            paragraph = self.paragraphs[number - 1]
-            table = paragraph.table
-            if table is None or not paragraph.rigid or table in warned:
+            paragraph = by_mark.get(str(number))
+            if paragraph is None or not paragraph.rigid or paragraph.table is None:
                 continue
-            before, after = baseline.get(table, 0), sizes.get(table, 0)
+            key = _table_key(paragraph.element)
+            if key is None or key in warned:
+                continue
+            before, after = baseline.get(key, 0), sizes.get(key, 0)
             if after > before * _OVERFLOW_RATIO and after - before > _OVERFLOW_CHARS:
-                warned.add(table)
-                grown.append(table)
+                warned.add(key)
+                grown.append(paragraph.table)
         if not grown:
             return change
         warning = (
@@ -909,6 +1007,462 @@ class HwpxDocument:
             change.in_urls,
             change.skipped,
         )
+
+    # --- 이름표 옆 칸 채우기 --------------------------------------------------------------------------
+
+    def _fill_cell(self, index: int, edit: Edit) -> Change:
+        """이름표 칸(``target``, 예: ``"성명"``) 옆 칸에 값을 쓴다.
+
+        값 칸은 이름표 칸의 오른쪽 칸이고, 오른쪽에 칸이 없으면 아래 칸이다. 값 칸이 비어 있으면 채우고, 글자가
+        든 문단이 하나면 그 글자를 통째로 바꾼다. ``paragraph`` 를 주면 그 문단이 든 표(또는 그 문단이 품은 표)
+        안에서만 찾는다.
+        """
+        label = (edit.target or "").strip()
+        if not label or not _label_key(label):
+            raise EditError(
+                f"Edit {index}: target is required: the label written in the cell next to the "
+                'cell to fill, such as "성명".',
+                index,
+            )
+        new = edit.new_text.replace("\r\n", "\n")
+        if not new.strip():
+            raise EditError(
+                f"Edit {index}: new_text is the value to write into the cell and cannot be empty.",
+                index,
+            )
+        _check_new_text(index, new)
+        tables = self._tables_for(index, edit.paragraph)
+        by_element = {p.element: p for p in self.paragraphs}
+        key = _label_key(label)
+        found: list[tuple[_Cell, _Cell | None]] = []
+        for table in tables:
+            cells = _grid(table)
+            if cells is None:
+                continue
+            for cell in cells:
+                text = " ".join(by_element[x].text for x in _cell_paragraphs(cell.element))
+                if _label_key(text) == key:
+                    found.append((cell, _value_cell(cells, cell)))
+        where = f"the tables of paragraph {edit.paragraph}" if edit.paragraph else "the tables"
+        if not found:
+            raise EditError(
+                f"Edit {index}: no table cell in {where} has exactly the label {label!r} (spaces "
+                "and a trailing colon are ignored). Copy the label from the view, or fill the "
+                "cell by its paragraph label (op replace with paragraph and an empty old_text).",
+                index,
+            )
+        if len(found) > 1:
+            places = []
+            for cell, _ in found[:5]:
+                first = by_element[next(_cell_paragraphs(cell.element))]
+                places.append(f"p{self._number(first)} ({first.location})")
+            raise EditError(
+                f"Edit {index}: {len(found)} cells have the label {label!r}: "
+                f"{', '.join(places)}. Set paragraph to a paragraph of the right table (for "
+                'example "p12") to choose one.',
+                index,
+            )
+        cell, value = found[0]
+        label_paragraph = by_element[next(_cell_paragraphs(cell.element))]
+        if value is None:
+            raise EditError(
+                f"Edit {index}: the cell labeled {label!r} ({label_paragraph.location}) has no "
+                "cell to its right or below it. Fill a cell by its paragraph label instead (op "
+                "replace with paragraph and an empty old_text).",
+                index,
+            )
+        paragraphs = [by_element[x] for x in _cell_paragraphs(value.element)]
+        written = [x for x in paragraphs if x.text]
+        target = paragraphs[0] if not written else written[0]
+        number = self._number(target)
+        if len(written) > 1:
+            raise EditError(
+                f"Edit {index}: the cell next to {label!r} ({target.location}) has several "
+                "paragraphs with text. Change them with op replace instead.",
+                index,
+            )
+        _check_editable(index, target, number)
+        before = target.text
+        editor = _Editor(target.element, index, number)
+        if before:
+            editor.replace(0, before, new)
+        else:
+            editor.fill(new)
+        editor.commit()
+        self._changed(target)
+        old_snip, new_snip = snippets(before, new)
+        note = f"filled the cell next to {label!r}, p{number} ({target.location}): {new_snip!r}"
+        if before:
+            note += f" (replaced its old value {old_snip!r})"
+        return Change(index, number, 1, old_snip, new_snip, kind="fill_cell", note=note)
+
+    def _tables_for(self, index: int, ref: str | None) -> list[etree._Element]:
+        """이름표를 찾을 표들. ``ref`` 가 없으면 문서의 모든 표 (구역 순서, 중첩 표 포함)."""
+        if not ref:
+            return [e for part in self._sections for e in self._root(part).iter() if _is(e, "tbl")]
+        paragraph = self._paragraph(index, ref)
+        inner = next((a for a in paragraph.element.iterancestors() if _is(a, "tbl")), None)
+        if inner is not None:
+            return [inner, *(e for e in inner.iter() if _is(e, "tbl") and e is not inner)]
+        held = [e for e in paragraph.element.iter() if _is(e, "tbl")]
+        if not held:
+            raise EditError(
+                f"Edit {index}: paragraph {ref} is not in a table and holds no table. Set "
+                "paragraph to any paragraph of the table that has the label.",
+                index,
+            )
+        return held
+
+    # --- 문단 넣기·지우기·옮기기 ----------------------------------------------------------------------
+
+    def _insert_paragraph(self, index: int, edit: Edit) -> Change:
+        """기준 문단 앞이나 뒤에 새 문단을 넣는다. ``new_text`` 의 줄마다 문단 하나.
+
+        새 문단은 이웃 문단의 모양(문단 모양·스타일 번호, 글자 모양 번호)을 그대로 쓴다. 개조식 기호(``-``,
+        ``○``)는 글자이므로 ``new_text`` 에 넣어야 한다.
+        """
+        reference = self._paragraph(index, edit.paragraph)
+        number = self._number(reference)
+        position = _position(index, edit)
+        text = re.sub(r"\n{2,}", "\n", edit.new_text.replace("\r\n", "\n")).strip("\n")
+        lines = text.split("\n")
+        if not text.strip() or any(not line.strip() for line in lines):
+            raise EditError(
+                f"Edit {index}: new_text is the text of the new paragraph and cannot be empty "
+                "(empty paragraphs cannot be added).",
+                index,
+            )
+        for line in lines:
+            _check_new_text(index, line)
+        if position == "before" and _has_section_settings(reference.element):
+            raise EditError(
+                f"Edit {index}: paragraph p{number} starts a section and holds its page "
+                "settings, so nothing can be inserted before it. Insert after it instead.",
+                index,
+            )
+        model = _model_paragraph(reference.element, position)
+        key = _text_key(model)
+        anchor = reference.element
+        for line in lines:
+            new = _blank_paragraph(model, key, line)
+            if position == "after":
+                anchor.addnext(new)
+                anchor = new
+            else:
+                reference.element.addprevious(new)
+        self._changed(reference)
+        count = f"{len(lines)} paragraphs" if len(lines) > 1 else "a paragraph"
+        where = f" ({reference.location})" if reference.location else ""
+        note = f"inserted {count} {position} p{number}{where}: {_shorten(text)!r}"
+        if model is not reference.element:
+            source = next((p for p in self.paragraphs if p.element is model), None)
+            if source is not None:
+                note += f" (formatted like p{self._number(source)})"
+        return Change(index, number, len(lines), "", _shorten(text), kind=edit.op, note=note)
+
+    def _check_movable(self, index: int, paragraph: Paragraph, action: str) -> None:
+        """문단을 지우거나 옮겨도 되는지. 구역 설정·머리글·문단 밖으로 이어지는 필드는 거절한다."""
+        number = self._number(paragraph)
+        element = paragraph.element
+        if _has_section_settings(element):
+            raise EditError(
+                f"Edit {index}: paragraph p{number} starts a section and holds its page "
+                f"settings, so it cannot be {action}.",
+                index,
+            )
+        controls = {_local(e) for e in element.iter() if isinstance(e.tag, str)}
+        if controls & set(_NOTE_CTRLS):
+            raise EditError(
+                f"Edit {index}: paragraph p{number} holds the header or footer settings of the "
+                f"page, so it cannot be {action}.",
+                index,
+            )
+        begins = {e.get("id", "") for e in element.iter() if _is(e, "fieldBegin")}
+        ends = {e.get("beginIDRef", "") for e in element.iter() if _is(e, "fieldEnd")}
+        if begins != ends:
+            raise EditError(
+                f"Edit {index}: paragraph p{number} is part of a field (form field, link or "
+                f"memo) that continues into another paragraph, so it cannot be {action}.",
+                index,
+            )
+
+    def _delete_paragraph(self, index: int, edit: Edit) -> Change:
+        """문단을 지운다. 칸·머리글의 마지막 문단이면 글자만 비운다 (한글은 빈 문단 목록을 못 연다)."""
+        paragraph = self._paragraph(index, edit.paragraph)
+        number = self._number(paragraph)
+        self._check_movable(index, paragraph, "deleted")
+        if paragraph.tracked:
+            raise EditError(
+                f"Edit {index}: paragraph p{number} has tracked changes, so it cannot be deleted "
+                "yet. Ask the user to accept or reject them in Hangul first.",
+                index,
+            )
+        if paragraph.container:
+            tables = ", ".join(paragraph.holds) or "a table"
+            raise EditError(
+                f"Edit {index}: paragraph p{number} holds {tables}. Deleting a whole table is "
+                "not available for Hangul documents yet; delete its rows with delete_row, or "
+                "ask the user to delete it in Hangul.",
+                index,
+            )
+        if WALL in paragraph.text:
+            raise EditError(
+                f"Edit {index}: paragraph p{number} has a picture, footnote or other object "
+                f"(shown as {WALL}) that would be deleted with it. Ask the user to delete it in "
+                "Hangul, or change only its text with op replace.",
+                index,
+            )
+        element = paragraph.element
+        parent = element.getparent()
+        assert parent is not None
+        note = f"deleted paragraph p{number}: {_shorten(paragraph.text)!r}"
+        if _is(parent, "subList") and sum(1 for _ in _children(parent, "p")) == 1:
+            _clear_paragraph(element)
+            note += (
+                " (its text was removed but the empty paragraph stays, because a table cell, "
+                "header or footer must keep a paragraph)"
+            )
+        else:
+            parent.remove(element)
+        self._changed(paragraph)
+        return Change(index, number, 1, _shorten(paragraph.text), "", kind=edit.op, note=note)
+
+    def _move_paragraph(self, index: int, edit: Edit) -> Change:
+        """문단을 모양 그대로 ``target`` 문단 앞이나 뒤로 옮긴다 (표를 품은 문단이면 표도 같이)."""
+        paragraph = self._paragraph(index, edit.paragraph)
+        target = self._paragraph(index, edit.target, "target")
+        number, destination = self._number(paragraph), self._number(target)
+        position = _position(index, edit)
+        element = paragraph.element
+        if element is target.element:
+            raise EditError(
+                f"Edit {index}: target must be a different paragraph from p{number}.", index
+            )
+        if any(a is element for a in target.element.iterancestors()):
+            raise EditError(
+                f"Edit {index}: target p{destination} is inside the table held by p{number}, so "
+                "the paragraph cannot be moved there.",
+                index,
+            )
+        self._check_movable(index, paragraph, "moved")
+        if position == "before" and _has_section_settings(target.element):
+            raise EditError(
+                f"Edit {index}: target p{destination} starts a section and holds its page "
+                "settings, so nothing can be moved before it. Move it after p"
+                f"{destination} instead.",
+                index,
+            )
+        source = element.getparent()
+        assert source is not None
+        if _is(source, "subList") and sum(1 for _ in _children(source, "p")) == 1:
+            raise EditError(
+                f"Edit {index}: paragraph p{number} is the only paragraph of its table cell, "
+                "header or footer, so it cannot be moved away. Insert a copy with "
+                "insert_paragraph and clear this one instead.",
+                index,
+            )
+        if position == "after":
+            target.element.addnext(element)
+        else:
+            target.element.addprevious(element)
+        _drop_cache(element)
+        self._dirty.add(paragraph.part)
+        self._changed(target)
+        note = f"moved paragraph p{number} {position} p{destination}: {_shorten(paragraph.text)!r}"
+        if paragraph.holds:
+            note += f" (with {', '.join(paragraph.holds)} it holds)"
+        return Change(index, number, 1, _shorten(paragraph.text), "", kind=edit.op, note=note)
+
+    # --- 표 행 넣기·지우기 ---------------------------------------------------------------------------
+
+    def _row_of(self, index: int, edit: Edit) -> tuple[Paragraph, etree._Element, list[_Cell], str]:
+        """수정의 ``paragraph`` 가 든 칸과 그 표. ``(문단, 표, 칸 목록, "표1 2행" 같은 위치)``."""
+        paragraph = self._paragraph(index, edit.paragraph)
+        number = self._number(paragraph)
+        cell = next((a for a in paragraph.element.iterancestors() if _is(a, "tc")), None)
+        row = cell.getparent() if cell is not None else None
+        table = row.getparent() if row is not None else None
+        if cell is None or table is None or not _is(table, "tbl"):
+            raise EditError(
+                f"Edit {index}: paragraph p{number} is not in a table cell. Set paragraph to a "
+                "paragraph inside the row, such as one labeled (표1 2행 1열).",
+                index,
+            )
+        cells = _grid(table)
+        if cells is None:
+            raise EditError(
+                f"Edit {index}: the table of p{number} has cell addresses that do not match its "
+                "rows, so its rows cannot be changed safely. Ask the user to change it in Hangul.",
+                index,
+            )
+        last = (paragraph.location or "").split(" › ")[-1]
+        found = re.search(r"표\d+ [\d~]+행", last)
+        label = found.group(0) if found else f"the row of p{number}"
+        if any(_local(e) in _TRACK_MARKS for e in row.iter() if isinstance(e.tag, str)):
+            raise EditError(
+                f"Edit {index}: {label} has tracked changes. Ask the user to accept or reject "
+                "them in Hangul first.",
+                index,
+            )
+        return paragraph, table, cells, label
+
+    def _insert_row(self, index: int, edit: Edit) -> Change:
+        """표 행 앞이나 뒤에 행을 넣는다. 칸 모양은 이웃 행을 따르고 ``cells`` 값을 왼쪽부터 칸마다 넣는다.
+
+        위아래로 합친 칸 가운데에 넣으면 그 칸을 한 행 늘린다 (새 행에 그 자리 칸은 없다).
+        """
+        paragraph, table, cells, label = self._row_of(index, edit)
+        number = self._number(paragraph)
+        position = _position(index, edit)
+        cell = next(a for a in paragraph.element.iterancestors() if _is(a, "tc"))
+        mine = next(c for c in cells if c.element is cell)
+        boundary = mine.row + mine.rows if position == "after" else mine.row
+        total = max(c.row + c.rows for c in cells)
+        columns = max(c.col + c.cols for c in cells)
+        template = boundary - 1 if position == "after" else boundary
+        starting = [c for c in cells if c.row == template]
+        header = bool(starting) and all(c.element.get("header") == "1" for c in starting)
+        if header and position == "after" and template + 1 < total:
+            template += 1  # 머리글 행(굵게·배경) 대신 아래 데이터 행의 모양을 따른다
+        values = [v.replace("\r\n", "\n") for v in (edit.cells or ())]
+        if not any(v.strip() for v in values):
+            raise EditError(
+                f"Edit {index}: cells must list the values of the new row, from left to right.",
+                index,
+            )
+        for value in values:
+            if "\n" in value or _FORBIDDEN_CHARS.search(value) or WALL in value:
+                raise EditError(
+                    f"Edit {index}: cell values cannot contain line breaks (use {LINE_BREAK}), "
+                    f"control characters or {WALL}.",
+                    index,
+                )
+        crossing = [c for c in cells if c.row < boundary < c.row + c.rows]
+        covered = {col for c in crossing for col in range(c.col, c.col + c.cols)}
+        slots: list[tuple[_Cell, int, int]] = []  # (모양을 따를 칸, 열, 열 수)
+        col = 0
+        while col < columns:
+            source = _cell_at(cells, template, col) if col not in covered else None
+            if source is None:
+                col += 1
+                continue
+            stop = col
+            while stop < source.col + source.cols and stop not in covered:
+                stop += 1
+            slots.append((source, col, stop - col))
+            col = stop
+        if not slots:
+            raise EditError(
+                f"Edit {index}: every column at that place is part of a cell merged from the "
+                "row above, so a row cannot be inserted there.",
+                index,
+            )
+        if len(values) > len(slots):
+            raise EditError(
+                f"Edit {index}: cells has {len(values)} values, but the new row has only "
+                f"{len(slots)} cells.",
+                index,
+            )
+        height = _row_height(cells, template)
+        for c in cells:
+            if c in crossing:
+                _set_cell(c.element, rows=c.rows + 1)
+                _add_height(c.element, "cellSz", height)
+            elif c.row >= boundary:
+                _set_cell(c.element, row=c.row + 1)
+        rows = list(_children(table, "tr"))
+        new_row = _make(rows[0], "tr")
+        for key, value in rows[0].attrib.items():
+            if key not in _TEMPORARY:
+                new_row.set(key, value)
+        padded = values + [""] * (len(slots) - len(values))
+        for (source, col, span), value in zip(slots, padded, strict=True):
+            new_row.append(_new_cell(source, boundary, col, span, height, value))
+        if boundary < len(rows):
+            rows[boundary].addprevious(new_row)
+        else:
+            rows[-1].addnext(new_row)
+        _bump(table, "rowCnt", 1)
+        _add_height(table, "sz", height)
+        self._changed(paragraph)
+        summary = _shorten(" | ".join(values))
+        note = f"inserted a table row {position} {label}: {summary!r}"
+        if crossing:
+            note += (
+                f" ({len(crossing)} cell(s) merged across rows were made one row taller, so the "
+                "new row has no cell of its own in those columns)"
+            )
+        if paragraph.rigid:
+            note += (
+                "; this table cannot break across pages: if it no longer fits on its page, its "
+                "bottom may be cut off. Ask the user to open the file in Hangul and check it"
+            )
+        return Change(index, number, 1, "", summary, kind=edit.op, note=note)
+
+    def _delete_row(self, index: int, edit: Edit) -> Change:
+        """``paragraph`` 가 든 표 행을 지운다. 위아래로 합친 칸은 한 행 줄인다 (글자는 남는다)."""
+        paragraph, table, cells, label = self._row_of(index, edit)
+        number = self._number(paragraph)
+        cell = next(a for a in paragraph.element.iterancestors() if _is(a, "tc"))
+        mine = next(c for c in cells if c.element is cell)
+        if mine.rows > 1:
+            raise EditError(
+                f"Edit {index}: the cell of p{number} is merged across rows "
+                f"{mine.row + 1}~{mine.row + mine.rows}, so it is not clear which row to delete. "
+                "Set paragraph to a paragraph in a cell of only that row.",
+                index,
+            )
+        row = mine.row
+        rows = list(_children(table, "tr"))
+        if len(rows) == 1:
+            raise EditError(
+                f"Edit {index}: {label} is the only row of its table. Deleting a whole table is "
+                "not available for Hangul documents yet.",
+                index,
+            )
+        doomed = [c for c in cells if c.row == row and c.rows == 1]
+        for c in doomed:
+            fields = [e for e in c.element.iter() if _is(e, "fieldBegin") or _is(e, "fieldEnd")]
+            begins = {e.get("id", "") for e in fields if _is(e, "fieldBegin")}
+            ends = {e.get("beginIDRef", "") for e in fields if _is(e, "fieldEnd")}
+            if begins != ends:
+                raise EditError(
+                    f"Edit {index}: {label} has a field that continues outside the row, so it "
+                    "cannot be deleted.",
+                    index,
+                )
+        by_element = {p.element: p for p in self.paragraphs}
+        values = []
+        for c in doomed:
+            inside = [by_element[x].text for x in _cell_paragraphs(c.element)]
+            values.append(" ".join(x for x in inside if x))
+        height = _row_height(cells, row)
+        following = rows[row + 1] if row + 1 < len(rows) else None
+        for c in cells:
+            if c.row < row < c.row + c.rows:
+                _set_cell(c.element, rows=c.rows - 1)
+                _add_height(c.element, "cellSz", -height)
+            elif c.row == row and c.rows > 1 and following is not None:
+                # 이 행에서 시작해 아래로 합친 칸: 다음 행으로 옮기고 한 행 줄인다 (글자는 그대로).
+                _set_cell(c.element, rows=c.rows - 1)
+                _add_height(c.element, "cellSz", -height)
+                after = next(
+                    (x for x in _children(following, "tc") if (_address(x) or (0, 0))[1] > c.col),
+                    None,
+                )
+                if after is not None:
+                    after.addprevious(c.element)
+                else:
+                    following.append(c.element)
+            elif c.row > row:
+                _set_cell(c.element, row=c.row - 1)
+        table.remove(rows[row])
+        _bump(table, "rowCnt", -1)
+        _add_height(table, "sz", -height)
+        self._changed(paragraph)
+        summary = _shorten(" | ".join(values))
+        note = f"deleted table row {label}: {summary!r}"
+        return Change(index, number, 1, summary, "", kind=edit.op, note=note)
 
     # --- 저장 ------------------------------------------------------------------------------------
 
@@ -968,18 +1522,18 @@ def _format_paragraph(paragraph: Paragraph) -> str:
     return f"{prefix} {paragraph.text}".rstrip(" ")
 
 
-def _check_editable(index: int, paragraph: Paragraph) -> None:
-    """이번 단계에서 고칠 수 없는 문단이면 오류를 올린다."""
+def _check_editable(index: int, paragraph: Paragraph, number: int) -> None:
+    """이번 단계에서 글자를 고칠 수 없는 문단이면 오류를 올린다 (``number``: 오류에 쓸 문단 번호)."""
     if paragraph.tracked:
         raise EditError(
-            f"Edit {index}: paragraph p{paragraph.number} has tracked changes (recorded "
+            f"Edit {index}: paragraph p{number} has tracked changes (recorded "
             "insertions or deletions), which cannot be edited yet. Ask the user to accept or "
             "reject them in Hangul first.",
             index,
         )
     if paragraph.container:
         raise EditError(
-            f"Edit {index}: paragraph p{paragraph.number} holds a table, so its own text cannot "
+            f"Edit {index}: paragraph p{number} holds a table, so its own text cannot "
             "be edited yet. The text inside the table cells is shown as separate paragraphs "
             "and can be edited.",
             index,
@@ -989,9 +1543,9 @@ def _check_editable(index: int, paragraph: Paragraph) -> None:
 def _check_new_text(index: int, text: str) -> None:
     if "\n" in text:
         raise EditError(
-            f"Edit {index}: new_text contains a line break. Hangul (HWPX) paragraphs cannot be "
-            f"split yet: keep the new text in one paragraph, or use {LINE_BREAK} for a line "
-            "break inside the paragraph.",
+            f"Edit {index}: new_text contains a line break. Replacing text cannot split a Hangul "
+            f"(HWPX) paragraph: use {LINE_BREAK} for a line break inside the paragraph, or add "
+            "new paragraphs with op insert_paragraph.",
             index,
         )
     if _FORBIDDEN_CHARS.search(text):
@@ -1002,6 +1556,238 @@ def _check_new_text(index: int, text: str) -> None:
             "object. Objects cannot be added.",
             index,
         )
+
+
+def _shorten(value: str) -> str:
+    return value if len(value) <= SNIPPET_CHARS else value[: SNIPPET_CHARS - 1] + "…"
+
+
+def _position(index: int, edit: Edit) -> str:
+    position = (edit.position or "after").strip().lower()
+    if position not in ("after", "before"):
+        raise EditError(f'Edit {index}: position must be "after" or "before".', index)
+    return position
+
+
+def _table_key(paragraph: etree._Element) -> str | None:
+    """문단이 든 가장 안쪽 표의 임시 번호 (``_TABLE_MARK``). 표 밖이거나 번호가 없으면 ``None``."""
+    table = next((a for a in paragraph.iterancestors() if _is(a, "tbl")), None)
+    return table.get(_TABLE_MARK) if table is not None else None
+
+
+def _has_section_settings(paragraph: etree._Element) -> bool:
+    """구역 설정(``hp:secPr``)을 든 문단인지 (구역 첫 문단). 표 칸 안의 것은 세지 않는다."""
+    return any(_is(child, "secPr") for run in _children(paragraph, "run") for child in run)
+
+
+def _drop_cache(paragraph: etree._Element) -> None:
+    """문단의 줄 배치 캐시를 지운다 (한글이 열 때 다시 배치한다)."""
+    for cache in list(_children(paragraph, "linesegarray")):
+        paragraph.remove(cache)
+
+
+def _text_key(paragraph: etree._Element) -> str:
+    """새 글자에 쓸 글자 모양 번호: 문단의 첫 글자의 것, 글자가 없으면 첫 run 의 것."""
+    for glyph in _layout(paragraph).glyphs:
+        if not glyph.wall and glyph.char.strip():
+            return str(glyph.key)
+    run = next(_children(paragraph, "run"), None)
+    return run.get("charPrIDRef", "0") if run is not None else "0"
+
+
+def _model_paragraph(reference: etree._Element, position: str) -> etree._Element:
+    """새 문단이 모양을 따를 문단.
+
+    기준 문단에 글자가 있고 표를 품지 않았으면 그 문단이다. 아니면(빈 줄, 표 자리) 같은 자리(본문·칸)에서 넣는
+    쪽부터 가장 가까운 글자 있는 문단을 찾고, 없으면 기준 문단을 쓴다.
+    """
+
+    def plain(element: etree._Element) -> bool:
+        layout = _layout(element)
+        return not layout.container and bool(layout.text.replace(WALL, "").strip())
+
+    if plain(reference):
+        return reference
+    nearer = reference.itersiblings(preceding=position == "after")
+    farther = reference.itersiblings(preceding=position != "after")
+    for siblings in (nearer, farther):
+        for sibling in siblings:
+            if _is(sibling, "p") and plain(sibling):
+                return sibling
+    return reference
+
+
+def _blank_paragraph(model: etree._Element, key: str, text: str) -> etree._Element:
+    """``model`` 의 문단 속성(문단 모양·스타일 번호)을 따른 새 문단. 글자 모양 ``key`` 인 run 하나에 ``text``."""
+    paragraph = _make(model, "p")
+    for name, value in model.attrib.items():
+        if name not in _TEMPORARY:
+            paragraph.set(name, value)
+    for name in ("pageBreak", "columnBreak"):
+        if paragraph.get(name) is not None:
+            paragraph.set(name, "0")
+    run = _make(model, "run")
+    run.set("charPrIDRef", key)
+    paragraph.append(run)
+    if text:
+        _write_run(run, _new_tokens(run, text))
+    return paragraph
+
+
+def _clear_paragraph(paragraph: etree._Element) -> None:
+    """문단의 글자를 모두 비운다. 첫 run 하나(글자 모양 번호)만 빈 채로 남긴다."""
+    runs = list(_children(paragraph, "run"))
+    for child in list(paragraph):
+        if child is not (runs[0] if runs else None):
+            paragraph.remove(child)
+    if runs:
+        for child in list(runs[0]):
+            runs[0].remove(child)
+
+
+# --- 표 격자 ---------------------------------------------------------------------------------------
+
+
+def _address(cell: etree._Element) -> tuple[int, int] | None:
+    """칸 주소 ``(행, 열)`` (0부터). 없거나 숫자가 아니면 ``None``."""
+    address = next(_children(cell, "cellAddr"), None)
+    if address is None:
+        return None
+    try:
+        return int(address.get("rowAddr", "")), int(address.get("colAddr", ""))
+    except ValueError:
+        return None
+
+
+def _grid(table: etree._Element) -> list[_Cell] | None:
+    """표의 칸들과 격자 자리. ``hp:tr`` 의 순서가 칸 주소의 행과 맞지 않으면 ``None`` (행을 고치지 않는다)."""
+    cells: list[_Cell] = []
+    for number, row in enumerate(_children(table, "tr")):
+        for element in _children(row, "tc"):
+            address = _address(element)
+            if address is None or address[0] != number:
+                return None
+            span = next(_children(element, "cellSpan"), None)
+            try:
+                rows = int(span.get("rowSpan", "1")) if span is not None else 1
+                cols = int(span.get("colSpan", "1")) if span is not None else 1
+            except ValueError:
+                return None
+            if rows < 1 or cols < 1:
+                return None
+            cells.append(_Cell(element, address[0], address[1], rows, cols))
+    return cells or None
+
+
+def _cell_at(cells: list[_Cell], row: int, col: int) -> _Cell | None:
+    """격자 자리 ``(row, col)`` 를 덮는 칸."""
+    return next(
+        (c for c in cells if c.row <= row < c.row + c.rows and c.col <= col < c.col + c.cols),
+        None,
+    )
+
+
+def _value_cell(cells: list[_Cell], label: _Cell) -> _Cell | None:
+    """이름표 칸의 값 칸: 오른쪽 칸, 없으면 아래 칸."""
+    return _cell_at(cells, label.row, label.col + label.cols) or _cell_at(
+        cells, label.row + label.rows, label.col
+    )
+
+
+def _cell_paragraphs(cell: etree._Element) -> Iterator[etree._Element]:
+    """칸 자신의 문단들 (중첩 표 안 문단은 빼고)."""
+    return (p for sub in _children(cell, "subList") for p in _children(sub, "p"))
+
+
+def _label_key(text: str) -> str:
+    """이름표 비교용 글자: 빈칸(묶음·고정폭 포함)과 끝의 쌍점을 빼고 소문자로 (``"성  명 :"`` → ``"성명"``)."""
+    return re.sub(r"[\s\u00a0\u3000]+", "", text).rstrip(":：").lower()
+
+
+def _row_height(cells: list[_Cell], row: int) -> int:
+    """행 높이 (HWPUNIT): 그 행에만 있는 칸의 ``cellSz`` 높이. 모르면 0."""
+    heights = []
+    for c in cells:
+        if c.row <= row < c.row + c.rows:
+            size = next(_children(c.element, "cellSz"), None)
+            try:
+                height = int(size.get("height", "0")) if size is not None else 0
+            except ValueError:
+                continue
+            heights.append((c.rows, height // c.rows))
+    return min(heights)[1] if heights else 0
+
+
+def _set_cell(cell: etree._Element, row: int | None = None, rows: int | None = None) -> None:
+    """칸 주소의 행(``rowAddr``)이나 합친 행 수(``rowSpan``)를 바꾼다."""
+    if row is not None:
+        address = next(_children(cell, "cellAddr"))
+        address.set("rowAddr", str(row))
+    if rows is not None:
+        span = next(_children(cell, "cellSpan"), None)
+        if span is None:
+            span = _make(cell, "cellSpan")
+            span.set("colSpan", "1")
+            next(_children(cell, "cellAddr")).addnext(span)
+        span.set("rowSpan", str(rows))
+
+
+def _add_height(element: etree._Element, child: str, delta: int) -> None:
+    """``element`` 의 크기 요소(``hp:sz``·``hp:cellSz``) 높이에 ``delta`` 를 더한다. 숫자가 아니면 그대로."""
+    size = next(_children(element, child), None)
+    if size is None or not delta:
+        return
+    try:
+        size.set("height", str(max(int(size.get("height", "")) + delta, 0)))
+    except ValueError:
+        return
+
+
+def _bump(element: etree._Element, name: str, delta: int) -> None:
+    """정수 속성 ``name`` 에 ``delta`` 를 더한다. 없거나 숫자가 아니면 그대로."""
+    try:
+        element.set(name, str(int(element.get(name, "")) + delta))
+    except ValueError:
+        return
+
+
+def _new_cell(
+    source: _Cell, row: int, col: int, cols: int, height: int, value: str
+) -> etree._Element:
+    """``source`` 칸의 모양(테두리·여백·문단 모양)을 따른 새 칸. 문단 하나에 ``value``."""
+    cell = deepcopy(source.element)
+    for element in cell.iter():
+        if isinstance(element.tag, str):
+            for name in _TEMPORARY:
+                element.attrib.pop(name, None)
+    if cell.get("header") is not None:
+        cell.set("header", "0")
+    for sub in _children(cell, "subList"):
+        paragraphs = list(_children(sub, "p"))
+        model = paragraphs[0] if paragraphs else None
+        for paragraph in paragraphs:
+            sub.remove(paragraph)
+        if model is not None:
+            sub.append(_blank_paragraph(model, _text_key(model), value))
+        value = ""  # 값은 첫 문단 목록에만
+    address = next(_children(cell, "cellAddr"), None)
+    if address is not None:
+        address.set("rowAddr", str(row))
+        address.set("colAddr", str(col))
+    span = next(_children(cell, "cellSpan"), None)
+    if span is not None:
+        span.set("rowSpan", "1")
+        span.set("colSpan", str(cols))
+    size = next(_children(cell, "cellSz"), None)
+    if size is not None:
+        try:
+            width = int(size.get("width", "0"))
+            size.set("width", str(width * cols // source.cols))
+        except ValueError:
+            pass
+        if height:
+            size.set("height", str(height))
+    return cell
 
 
 # --- 고치기 ----------------------------------------------------------------------------------------
