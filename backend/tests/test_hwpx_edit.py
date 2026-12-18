@@ -284,11 +284,11 @@ def test_objects_are_walls():
     footnote = '<hp:ctrl><hp:footNote number="1"><hp:subList>' + p(r(t("주석")))
     footnote += "</hp:subList></hp:footNote></hp:ctrl>"
     data = simple(p(r(t("본문")), r(footnote), r(t(" 이어짐"))))
-    assert texts(data) == ["본문￼ 이어짐"]
+    assert texts(data) == ["본문￼ 이어짐", "주석"]  # 각주 글은 따로 (각주 1) 문단으로
     with pytest.raises(EditError, match="touches a table, picture, footnote"):
         edit(data, Edit("본문￼ 이어", "본문 이어"))
     result = edit(data, Edit("이어짐", "계속"))
-    assert texts(result) == ["본문￼ 계속"]
+    assert texts(result) == ["본문￼ 계속", "주석"]
     assert len(list(section_root(result).iter(f"{{{HP}}}footNote"))) == 1
 
 

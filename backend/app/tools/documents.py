@@ -237,9 +237,12 @@ HWPX_VIEW_LEGEND = (
     "labels after it say where the paragraph is: (표1 2행 1열) a table cell, with › for a table "
     "inside a cell (표1 2행 1열 › 표1 1행 1열) and 1~2행 / 2~3열 for merged cells; (머리글 1) / "
     "(바닥글 1) a header or footer; (개요 1) and other names are the paragraph style, and (빈 칸) "
-    "an empty table cell. Never include the labels in old_text. (표1 자리) marks the paragraph "
-    f"that holds table 1: its own text cannot be edited, but the cells can. {WALL} marks a "
-    "table, picture, footnote number or other object that cannot be edited; tabs are shown as "
+    "an empty table cell; (각주 1), (미주 1), (글상자 1) and (캡션 1) are the text of a footnote, "
+    "endnote, text box or caption, shown right after the paragraph that holds it. Never include "
+    "the labels in old_text. (표1 자리) or (각주 1 자리) marks the paragraph that holds table 1 "
+    "or footnote 1: a table holder's own text cannot be edited, but the cells can. "
+    f"{WALL} marks a table, picture, footnote number or other object that cannot be edited "
+    "(the one at the start of a footnote is its number); tabs are shown as "
     f"tab characters and {LINE_BREAK} is a line break inside the paragraph. Paragraphs labeled "
     "(변경 추적 기록 있음) have tracked changes and cannot be edited. Other empty paragraphs are "
     "not shown but keep their number: to fill an empty paragraph or cell, set paragraph and "
@@ -959,9 +962,10 @@ def make_edit_document(settings: Settings) -> BaseTool:
 
         Text files are changed by replacing text. Hangul documents (HWPX, and HWP, which is
         converted to HWPX) keep their formatting and layout: you can replace text (in
-        paragraphs, table cells, headers and footers, including filling an empty cell), fill a
-        form cell by its label (fill_cell), insert, delete and move paragraphs, and insert and
-        delete table rows; new paragraphs and rows copy the look of their neighbours. PowerPoint presentations keep their
+        paragraphs, table cells, headers and footers, footnotes, endnotes, text boxes and
+        captions, including filling an empty cell), fill a form cell by its label (fill_cell),
+        insert, delete and move paragraphs, and insert and delete table rows; new paragraphs
+        and rows copy the look of their neighbours. PowerPoint presentations keep their
         formatting and layout: you can change the text of slides, tables and speaker notes,
         add, delete, merge or re-level paragraphs inside a text box, add slides (from a layout,
         or drawn like create_presentation with slide_spec: tables, numbers, cards, steps …),

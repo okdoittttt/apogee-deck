@@ -127,8 +127,12 @@ _ZERO_CTRLS = frozenset(
 """길이 없이 그대로 두는 컨트롤(``hp:ctrl`` 의 자식). 나머지(각주·미주·자동 번호 등)는 벽이다."""
 _NOTE_CTRLS = {"header": "머리글", "footer": "바닥글"}
 """보기에 따로 보여줄 머리글·바닥글 컨트롤 → 위치 표시."""
+_INNER_CTRLS = {"footNote": "각주", "endNote": "미주"}
+"""글이 든 컨트롤 → 위치 표시. 그 컨트롤을 품은 문단 바로 뒤에 보여준다."""
+_BOX_PARENTS = {"drawText": "글상자", "caption": "캡션"}
+"""개체(도형·그림·표) 안에서 문단 목록(``hp:subList``)을 품는 요소 → 위치 표시."""
 
-_HIDDEN_STYLES = frozenset({"바탕글", "본문", "Normal", "Body"})
+_HIDDEN_STYLES = frozenset({"바탕글", "본문", "각주", "미주", "Normal", "Body"})
 """보기에서 표시하지 않는 스타일 이름 (평범한 본문)."""
 
 _FORBIDDEN_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\ufffe\uffff]")
@@ -345,7 +349,8 @@ class Paragraph:
         table: 문단이 든 가장 안쪽 표의 경로 (예: ``"표3"``, ``"표3 2행 1열 › 표1"``). 표 밖이면 ``None``.
         rigid: 문단이 든 표가 쪽을 넘어 나뉘지 못하는 표인지 (글자처럼 취급, 쪽 나눔 없음).
         section: 문단이 든 구역 번호 (1부터, ``spine`` 순서).
-        holds: 이 문단에 든 표들의 이름 (예: ``("표3",)``). 보기에서 ``(표3 자리)`` 로 보여준다.
+        holds: 이 문단에 든 표·각주·미주·글상자·캡션의 이름 (예: ``("표3", "각주 1")``). 보기에서
+            ``(표3 자리)`` 로 보여준다. 그 개체의 문단은 이 문단 바로 뒤에 ``(각주 1)`` 같은 위치로 나온다.
     """
 
     number: int
@@ -442,6 +447,8 @@ class HwpxDocument:
         self._paragraphs: list[Paragraph] | None = None
         self._styles: list[str] | None = None
         self._marked_total = 0  # 호출을 시작할 때의 문단 수 (``_mark``). 호출 밖이면 0
+        # 각주·미주·글상자·캡션 번호 (문단을 훑을 때 문서 전체에서 센다)
+        self._objects: dict[str, int] = {}
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "HwpxDocument":
@@ -507,6 +514,7 @@ class HwpxDocument:
     def paragraphs(self) -> list[Paragraph]:
         """모든 문단 (구역 순서대로 본문과 표 칸, 그다음 머리글·바닥글. 빈 문단 포함)."""
         if self._paragraphs is None:
+            self._objects = {}
             found: list[_Found] = []
             notes: list[
                 tuple[str, etree._Element, str, int]
@@ -557,7 +565,7 @@ class HwpxDocument:
         notes: list[tuple[str, etree._Element, str, int]] | None,
         empty_cell: bool = False,
     ) -> None:
-        """문단과, 그 문단에 든 표의 칸 문단을 순서대로 ``found`` 에 넣는다.
+        """문단과, 그 문단에 든 표의 칸·각주·미주·글상자·캡션 문단을 순서대로 ``found`` 에 넣는다.
 
         Args:
             paragraph: 훑을 문단.
@@ -576,11 +584,51 @@ class HwpxDocument:
                     counter[0] += 1
                     holds.append(f"표{counter[0]}")
                     self._table(child, part, place, counter[0], found)
-                elif _is(child, "ctrl") and notes is not None:
+                    self._boxes(child, part, place, holds, found)
+                elif _is(child, "ctrl"):
                     for control in child:
                         kind = _local(control)
-                        if kind in _NOTE_CTRLS:
+                        if kind in _NOTE_CTRLS and notes is not None:
                             notes.append((kind, control, part, place.section))
+                        elif kind in _INNER_CTRLS:
+                            label = self._object_label(_INNER_CTRLS[kind])
+                            holds.append(label)
+                            self._inner(control, part, place, label, found)
+                elif isinstance(child.tag, str) and not (_is(child, "t") or _is(child, "secPr")):
+                    self._boxes(child, part, place, holds, found)
+
+    def _object_label(self, kind: str) -> str:
+        """다음 개체 번호를 붙인 위치 표시 (예: ``"각주 2"``)."""
+        self._objects[kind] = self._objects.get(kind, 0) + 1
+        return f"{kind} {self._objects[kind]}"
+
+    def _inner(
+        self,
+        element: etree._Element,
+        part: str,
+        place: _Place,
+        label: str,
+        found: list["_Found"],
+    ) -> None:
+        """각주·미주·글상자 같은 개체의 문단 목록(``hp:subList``)을 ``label`` 자리로 훑는다."""
+        inner = _Place(prefix=label, section=place.section)
+        for sub in _children(element, "subList"):
+            for paragraph in _children(sub, "p"):
+                self._walk(paragraph, part, inner, [0], found, None)
+
+    def _boxes(
+        self,
+        element: etree._Element,
+        part: str,
+        place: _Place,
+        holds: list[str],
+        found: list["_Found"],
+    ) -> None:
+        """도형·그림·표 안의 글상자와 캡션 문단을 훑는다 (표 칸은 ``_table`` 이 따로 훑는다)."""
+        for parent, kind in _text_boxes(element):
+            label = self._object_label(kind)
+            holds.append(label)
+            self._inner(parent, part, place, label, found)
 
     def _table(
         self,
@@ -1479,6 +1527,22 @@ class HwpxDocument:
             for name in sorted(self._dirty)
         }
         return package.write_entries(self._entries, changed=changed)
+
+
+def _text_boxes(element: etree._Element) -> Iterator[tuple[etree._Element, str]]:
+    """개체 안에서 글이 든 요소(글상자 ``hp:drawText``, 캡션 ``hp:caption``)와 그 종류, 나오는 순서대로.
+
+    문단 목록(``hp:subList``)을 만나면 그 안으로 내려가지 않는다 (표 칸이나 글상자 안의 개체는 그 문단을 훑을 때
+    따로 찾는다).
+    """
+    for child in element:
+        if not isinstance(child.tag, str):
+            continue
+        name = _local(child)
+        if name in _BOX_PARENTS and next(_children(child, "subList"), None) is not None:
+            yield child, _BOX_PARENTS[name]
+        elif not _is(child, "subList"):
+            yield from _text_boxes(child)
 
 
 def _rigid(table: etree._Element) -> bool:
