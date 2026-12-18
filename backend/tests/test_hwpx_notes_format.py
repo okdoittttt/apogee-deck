@@ -1,21 +1,30 @@
-"""HWPX 각주·미주·글상자·캡션 글 고치기, HWP 변환 테스트.
+"""HWPX 각주·미주·글상자·캡션 글 고치기, 글자 서식(``format``), 고친 곳 표시, HWP 변환 테스트.
 
 설계 ``works/hwpx/06-hwp-notes-format.md``. 모든 결과는 우리 구조 검사와 python-hwpx 검사를 통과해야 한다
 (``test_hwpx_edit.saved``).
 """
 
+import io
+import re
+import zipfile
+
 import pytest
-from hwpx_fixture import cell, p, r, simple, t, table, to_hwp
-from test_hwpx_edit import edit, open_doc
+from hwpx_fixture import HP, cell, p, r, simple, t, table, to_hwp
+from test_hwpx_edit import edit, open_doc, runs_of, saved
 
 from app.documents.editing import hwp
-from app.documents.editing.hwpx import HwpxDocument
-from app.documents.editing.text import Edit, EditError
+from app.documents.editing.hwpx import MARK_FORMAT, HwpxDocument
+from app.documents.editing.text import Edit, EditError, TextFormat
 from app.documents.editing.versions import units_of
 
 
 def located(data: bytes) -> list[tuple[str | None, str]]:
     return [(x.location, x.text) for x in open_doc(data).paragraphs]
+
+
+def header_xml(data: bytes) -> str:
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        return zf.read("Contents/header.xml").decode()
 
 
 def note(kind: str, *paragraphs: str) -> str:
@@ -121,6 +130,107 @@ def test_table_caption_and_note_inside_a_cell():
         ("캡션 1", "[표 1] 예산"),
     ]
     assert located(edit(data, Edit("예산", "예산 현황")))[-1] == ("캡션 1", "[표 1] 예산 현황")
+
+
+# --- 글자 서식 ------------------------------------------------------------------------------------
+
+
+def test_format_splits_runs_and_adds_one_character_shape():
+    data = simple(p(r(t("매출은 120억 원이다."))))
+    document = open_doc(data)
+    (change,) = document.apply_edits(
+        [Edit("120억", op="format", format=TextFormat(bold=True, color="빨강"))]
+    )
+    assert change.note == "formatted p1 as bold, color 빨강: '120억'"
+    result = saved(document)
+    assert runs_of(result, "매출") == [("매출은 ", "0"), ("120억", "4"), (" 원이다.", "0")]
+    head = header_xml(result)
+    assert '<hh:charProperties itemCnt="5">' in head
+    assert re.search(r'<hh:charPr id="4"[^>]*textColor="#FF0000"[^>]*><hh:bold/>', head)
+
+
+def test_format_reuses_an_existing_shape():
+    # 1번은 굵게. 굵게를 빼면 0번과 같아지므로 새 모양을 만들지 않는다.
+    data = simple(p(r(t("앞"))), p(r(t("굵은 글"), shape=1)))
+    result = edit(data, Edit(op="format", paragraph="p2", format=TextFormat(bold=False)))
+    assert runs_of(result, "굵은") == [("굵은 글", "0")]
+    assert '<hh:charProperties itemCnt="4">' in header_xml(result)
+
+
+def test_format_underline_strike_highlight_and_all_occurrences():
+    data = simple(p(r(t("가 나 가"))), p(r(t("가"))))
+    document = open_doc(data)
+    (change,) = document.apply_edits(
+        [
+            Edit(
+                "가",
+                op="format",
+                replace_all=True,
+                format=TextFormat(underline=True, strike=True, highlight="노랑"),
+            )
+        ]
+    )
+    assert change.places == (1, 1, 2)
+    head = header_xml(saved(document))
+    assert 'shadeColor="#FFFF00"' in head
+    assert re.search(r'<hh:underline [^>]*type="BOTTOM"', head)
+    assert re.search(r'<hh:strikeout [^>]*shape="SOLID"', head)
+
+
+def test_format_refusals():
+    data = simple(p(r(t("글"))))
+    with pytest.raises(EditError, match="format is required"):
+        edit(data, Edit("글", op="format"))
+    with pytest.raises(EditError, match="unknown color"):
+        edit(data, Edit("글", op="format", format=TextFormat(color="무지개")))
+    with pytest.raises(EditError, match="already has that formatting"):
+        edit(data, Edit("글", op="format", format=TextFormat(bold=False)))
+
+
+# --- 고친 곳 표시 ----------------------------------------------------------------------------------
+
+
+def test_mark_colors_replaced_and_new_text_red():
+    data = simple(
+        p(r(t("매출은 120억 원이다."))),
+        p(r(table([cell(0, 0, p(r(t("이름")))), cell(0, 1, p(r()))]))),
+    )
+    document = open_doc(data)
+    document.apply_edits(
+        [
+            Edit("120억", "150억"),
+            Edit(op="insert_paragraph", paragraph="p1", new_text="새 문단"),
+            Edit(op="fill_cell", target="이름", new_text="홍길동"),
+            Edit(op="insert_row", paragraph="p3", cells=["김", "박"]),
+        ],
+        mark=MARK_FORMAT,
+    )
+    result = saved(document)
+    red = re.search(r'<hh:charPr id="(\d+)"[^>]*textColor="#FF0000"', header_xml(result))
+    assert red is not None
+    key = red.group(1)
+    assert runs_of(result, "매출") == [("매출은 ", "0"), ("150억", key), (" 원이다.", "0")]
+    assert runs_of(result, "새 문단") == [("새 문단", key)]
+    root = etree_root(result)
+    marked = {
+        "".join(x.itertext()): x.get("charPrIDRef")
+        for x in root.iter(f"{{{HP}}}run")
+        if "".join(x.itertext()) in ("홍길동", "김", "박")
+    }
+    assert marked == {"홍길동": key, "김": key, "박": key}
+
+
+def etree_root(data: bytes):
+    from lxml import etree
+
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        return etree.fromstring(zf.read("Contents/section0.xml"))
+
+
+def test_without_mark_nothing_is_colored():
+    result = edit(simple(p(r(t("120억")))), Edit("120억", "150억"))
+    assert runs_of(result, "150억") == [("150억", "0")]
+    assert "#FF0000" not in header_xml(result)
 
 
 # --- HWP ------------------------------------------------------------------------------------------

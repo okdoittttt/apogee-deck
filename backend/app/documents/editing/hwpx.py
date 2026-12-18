@@ -23,19 +23,27 @@
 
 import posixpath
 import re
-from collections.abc import Hashable, Iterator, Sequence
+from collections.abc import Callable, Hashable, Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 
 from lxml import etree
 
 from app.documents.editing import diff, package
-from app.documents.editing.docx import LINE_BREAK, WALL, ParagraphView
+from app.documents.editing.docx import (
+    _COLORS,
+    _HEX,
+    LINE_BREAK,
+    WALL,
+    ParagraphView,
+    _describe_format,
+)
 from app.documents.editing.text import (
     SNIPPET_CHARS,
     Change,
     Edit,
     EditError,
+    TextFormat,
     in_url,
     matches_query,
     snippets,
@@ -72,6 +80,7 @@ _DEFAULT_HPF = "Contents/content.hpf"
 HWPX_OPS = (
     "replace",
     "fill_cell",
+    "format",
     "insert_paragraph",
     "delete_paragraph",
     "move_paragraph",
@@ -85,6 +94,17 @@ _MARK = "okdoit-paragraph"
 _TABLE_MARK = "okdoit-table"
 """호출을 시작할 때의 표 순서를 다는 임시 속성 (넘침 알림이 같은 표를 비교하도록)."""
 _TEMPORARY = (_MARK, _TABLE_MARK)
+
+MARK_FORMAT = TextFormat(color="red")
+"""고친 곳 표시(``apply_some(mark=...)``)에 쓰는 서식: 공문서 검토 관행대로 빨간 글자."""
+
+_CHAR_PR_ORDER = (
+    "fontRef", "ratio", "spacing", "relSz", "offset", "italic", "bold", "underline",
+    "strikeout", "outline", "shadow", "emboss", "engrave", "supscript", "subscript",
+)  # fmt: skip
+"""``hh:charPr`` 자식의 스키마 순서 (한글이 쓰는 순서)."""
+_AUTO_COLORS = frozenset({"auto", "default", "none", "기본", "기본색", "자동"})
+_NO_HIGHLIGHT = frozenset({"none", "no", "off", "없음", "빼기"})
 
 NBSP = "\u00a0"
 """묶음 빈칸(``hp:nbSpace``)을 보기에서 나타내는 글자."""
@@ -449,6 +469,7 @@ class HwpxDocument:
         self._marked_total = 0  # 호출을 시작할 때의 문단 수 (``_mark``). 호출 밖이면 0
         # 각주·미주·글상자·캡션 번호 (문단을 훑을 때 문서 전체에서 센다)
         self._objects: dict[str, int] = {}
+        self._marking: TextFormat | None = None  # 고친 곳 표시 서식 (``apply_some(mark=...)`` 동안)
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "HwpxDocument":
@@ -738,7 +759,9 @@ class HwpxDocument:
 
     # --- 수정 ------------------------------------------------------------------------------------
 
-    def apply_some(self, edits: Sequence[Edit]) -> tuple[list[Change], list[EditError]]:
+    def apply_some(
+        self, edits: Sequence[Edit], mark: TextFormat | None = None
+    ) -> tuple[list[Change], list[EditError]]:
         """수정을 순서대로 적용하고, 적용할 수 없는 수정은 그 수정만 되돌리고 건너뛴다.
 
         문단 번호(``paragraph``·``target``)는 이 호출을 시작할 때의 번호다. 앞 수정이 문단을 넣거나 지우거나
@@ -747,6 +770,8 @@ class HwpxDocument:
 
         Args:
             edits: 적용할 수정 (1개 이상).
+            mark: 고친 곳 표시 서식 (예: ``MARK_FORMAT``). 주면 바꾸거나 새로 넣은 글자(바꾼 글자, 채운 칸, 새
+                문단, 새 행의 값)에 이 서식을 입힌다. 지운 글자는 표시하지 않는다.
 
         Returns:
             ``(성공한 수정의 바뀐 곳 요약, 실패한 수정의 오류)``.
@@ -757,6 +782,7 @@ class HwpxDocument:
         if not edits:
             raise EditError("No edits were given.")
         self._mark()
+        self._marking = mark
         try:
             baseline = self._table_sizes()
             warned: set[str] = set()
@@ -773,13 +799,15 @@ class HwpxDocument:
                 changes.append(self._overflow(change, baseline, warned))
         finally:
             self._unmark()
+            self._marking = None
         return changes, failures
 
-    def apply_edits(self, edits: Sequence[Edit]) -> list[Change]:
+    def apply_edits(self, edits: Sequence[Edit], mark: TextFormat | None = None) -> list[Change]:
         """수정을 순서대로 적용한다. 하나라도 실패하면 아무것도 적용하지 않는다.
 
         Args:
             edits: 적용할 수정 (1개 이상).
+            mark: 고친 곳 표시 서식 (``apply_some`` 참고).
 
         Returns:
             바뀐 곳 요약.
@@ -788,7 +816,7 @@ class HwpxDocument:
             EditError: 수정이 없거나, 어느 수정이든 적용할 수 없을 때 (첫 실패의 오류).
         """
         snapshot = self._snapshot()
-        changes, failures = self.apply_some(edits)
+        changes, failures = self.apply_some(edits, mark)
         if failures:
             self._restore(snapshot)
             self._unmark()
@@ -846,6 +874,7 @@ class HwpxDocument:
         handlers = {
             "replace": self._replace,
             "fill_cell": self._fill_cell,
+            "format": self._format,
             "insert_paragraph": self._insert_paragraph,
             "delete_paragraph": self._delete_paragraph,
             "move_paragraph": self._move_paragraph,
@@ -950,6 +979,8 @@ class HwpxDocument:
             for start in reversed(starts):
                 editor.replace(start, old, new)
             editor.commit()
+            for order, start in enumerate(starts):
+                self._mark_text(paragraph.element, start + order * (len(new) - len(old)), len(new))
             self._changed(paragraph)
             count += len(starts)
             places.extend([number] * len(starts))
@@ -1005,10 +1036,147 @@ class HwpxDocument:
         editor = _Editor(paragraph.element, index, number)
         editor.fill(new)
         editor.commit()
+        self._mark_text(paragraph.element, 0, len(new))
         self._changed(paragraph)
         where = f" ({paragraph.location})" if paragraph.location else ""
         note = f"filled empty paragraph p{number}{where}"
         return Change(index, number, 1, "", snippets("", new)[1], note=note)
+
+    # --- 글자 서식 ----------------------------------------------------------------------------------
+
+    def _format(self, index: int, edit: Edit) -> Change:
+        """``old_text``(없으면 ``paragraph`` 문단 전체)의 글자 서식을 바꾼다.
+
+        범위 경계에서 run 을 나누고, 가운데 run 은 원래 글자 모양을 복사해 고친 새 글자 모양 번호를 쓴다
+        (``_derive``). 표·그림 같은 개체(``￼``)는 서식을 바꾸지 않는다.
+        """
+        wanted = edit.format
+        if wanted is None or wanted.is_empty():
+            raise EditError(
+                f'Edit {index}: format is required for op "format" (for example '
+                '{"bold": true} or {"color": "red"}).',
+                index,
+            )
+        _check_format(index, wanted)
+        old = edit.old_text.replace("\r\n", "\n")
+        if not old:
+            if not edit.paragraph:
+                raise EditError(
+                    f"Edit {index}: set old_text (the text to format), or leave it empty and set "
+                    'paragraph (for example "p12") to format the whole paragraph.',
+                    index,
+                )
+            target = self._paragraph(index, edit.paragraph)
+            if not target.text.replace(WALL, "").strip():
+                raise EditError(
+                    f"Edit {index}: paragraph p{self._number(target)} has no text to format.", index
+                )
+            hits = [(target, 0, len(target.text))]
+        else:
+            target = self._paragraph(index, edit.paragraph) if edit.paragraph else None
+            targets = [target] if target is not None else self.paragraphs
+            hits = [(p, s, len(old)) for p in targets for s in diff.find_all(p.text, old)]
+            if not hits:
+                raise self._not_found(index, old, targets, edit.paragraph)
+            if len(hits) > 1 and not edit.replace_all:
+                raise EditError(
+                    f"Edit {index}: old_text appears {len(hits)} times. Include more surrounding "
+                    'text so that it matches exactly one place, set paragraph (for example "p12") '
+                    "to search only one paragraph, or set replace_all to format every occurrence.",
+                    index,
+                )
+        by_paragraph: dict[int, tuple[Paragraph, list[tuple[int, int]]]] = {}
+        for paragraph, start, length in hits:
+            if paragraph.tracked:
+                raise EditError(
+                    f"Edit {index}: paragraph p{self._number(paragraph)} has tracked changes, so "
+                    "its formatting cannot be changed yet.",
+                    index,
+                )
+            _, spans = by_paragraph.setdefault(paragraph.number, (paragraph, []))
+            if not spans or start >= spans[-1][0] + spans[-1][1]:
+                spans.append((start, length))
+        changed = 0
+        places: list[int] = []
+        for paragraph, spans in by_paragraph.values():
+            for start, length in reversed(spans):
+                changed += _restyle(
+                    paragraph.element, start, length, lambda key: self._derive(index, key, wanted)
+                )
+            places.extend([self._number(paragraph)] * len(spans))
+            self._changed(paragraph)
+        if not changed:
+            raise EditError(
+                f"Edit {index}: the text already has that formatting, so nothing changed.", index
+            )
+        first, start, length = hits[0]
+        sample = first.text[start : start + length]
+        where = f"p{places[0]}"
+        if len(places) > 1:
+            numbers = list(dict.fromkeys(places))
+            shown = ", ".join(f"p{n}" for n in numbers[:30])
+            more = f" and {len(numbers) - 30} more" if len(numbers) > 30 else ""
+            where = f"{len(places)} places in {len(numbers)} paragraphs ({shown}{more})"
+        note = f"formatted {where} as {_describe_format(wanted)}: {_shorten(sample)!r}"
+        return Change(
+            index, places[0], len(places), "", "", kind="format", note=note, places=tuple(places)
+        )
+
+    def _mark_text(self, paragraph: etree._Element, start: int, length: int) -> None:
+        """고친 곳 표시: 표시 서식이 켜져 있으면 문단 글자 ``[start, start + length)`` 에 입힌다."""
+        wanted = self._marking
+        if wanted is None or length <= 0:
+            return
+        _restyle(paragraph, start, length, lambda key: self._derive(0, key, wanted))
+
+    def _char_properties(self, index: int) -> etree._Element:
+        """``header.xml`` 의 글자 모양 목록(``hh:charProperties``)."""
+        head = self._root(self._header) if self._header is not None else None
+        found = (
+            next((e for e in head.iter() if _is(e, "charProperties", _HH)), None)
+            if head is not None
+            else None
+        )
+        if found is None:
+            raise EditError(
+                f"Edit {index}: this document has no list of character shapes (header.xml), so "
+                "its formatting cannot be changed.",
+                index,
+            )
+        return found
+
+    def _derive(self, index: int, key: str, wanted: TextFormat) -> str:
+        """글자 모양 ``key`` 에 ``wanted`` 를 입힌 글자 모양 번호.
+
+        같은 모양이 목록에 이미 있으면 그 번호를 쓰고, 없으면 원래 모양을 복사해 고친 것을 목록 끝에 붙인다.
+        한글은 글자 모양을 ``id`` 가 아니라 목록 자리로 찾으므로 새 번호는 목록 길이다.
+        """
+        props = self._char_properties(index)
+        shapes = [e for e in props if _is(e, "charPr", _HH)]
+        try:
+            base = shapes[int(key)]
+        except (ValueError, IndexError):
+            raise EditError(
+                f"Edit {index}: the text uses a character shape ({key}) that is not in the "
+                "document's list, so its formatting cannot be changed.",
+                index,
+            ) from None
+        shape = deepcopy(base)
+        shape.tail = None
+        _apply_format(shape, wanted)
+        wanted_key = _shape_key(shape)
+        for position, existing in enumerate(shapes):
+            if _shape_key(existing) == wanted_key:
+                return str(position)
+        shape.set("id", str(len(shapes)))
+        if shapes:
+            shapes[-1].addnext(shape)
+        else:
+            props.append(shape)
+        props.set("itemCnt", str(len(shapes) + 1))
+        assert self._header is not None
+        self._dirty.add(self._header)
+        return str(len(shapes))
 
     def _table_sizes(self) -> dict[str, int]:
         """쪽을 넘지 못하는 표마다 지금 글자 수 (넘침 알림의 기준). 열쇠는 표의 임시 번호(``_TABLE_MARK``)."""
@@ -1137,6 +1305,7 @@ class HwpxDocument:
         else:
             editor.fill(new)
         editor.commit()
+        self._mark_text(target.element, 0, len(new))
         self._changed(target)
         old_snip, new_snip = snippets(before, new)
         note = f"filled the cell next to {label!r}, p{number} ({target.location}): {new_snip!r}"
@@ -1193,6 +1362,7 @@ class HwpxDocument:
         anchor = reference.element
         for line in lines:
             new = _blank_paragraph(model, key, line)
+            self._mark_text(new, 0, len(line))
             if position == "after":
                 anchor.addnext(new)
                 anchor = new
@@ -1425,7 +1595,10 @@ class HwpxDocument:
                 new_row.set(key, value)
         padded = values + [""] * (len(slots) - len(values))
         for (source, col, span), value in zip(slots, padded, strict=True):
-            new_row.append(_new_cell(source, boundary, col, span, height, value))
+            new_cell = _new_cell(source, boundary, col, span, height, value)
+            for written in _cell_paragraphs(new_cell):
+                self._mark_text(written, 0, len(_paragraph_text(written)))
+            new_row.append(new_cell)
         if boundary < len(rows):
             rows[boundary].addprevious(new_row)
         else:
@@ -1707,6 +1880,141 @@ def _clear_paragraph(paragraph: etree._Element) -> None:
     if runs:
         for child in list(runs[0]):
             runs[0].remove(child)
+
+
+# --- 글자 서식 -------------------------------------------------------------------------------------
+
+
+def _color(value: str) -> str | None:
+    """색 이름·코드 → ``#RRGGBB``. 알 수 없으면 ``None``."""
+    name = value.strip()
+    match = _HEX.fullmatch(name)
+    rgb = match.group(1).upper() if match else _COLORS.get(name.lower())
+    return f"#{rgb}" if rgb else None
+
+
+def _check_format(index: int, wanted: TextFormat) -> None:
+    """알 수 없는 색 이름이면 오류를 올린다."""
+    if (
+        wanted.color is not None
+        and wanted.color.strip().lower() not in _AUTO_COLORS
+        and _color(wanted.color) is None
+    ):
+        raise EditError(
+            f"Edit {index}: unknown color {wanted.color!r}. Use a color name such as red, blue "
+            'or 빨강, a code such as "#C00000", or "auto" for the default color.',
+            index,
+        )
+    if (
+        wanted.highlight is not None
+        and wanted.highlight.strip().lower() not in _NO_HIGHLIGHT
+        and _color(wanted.highlight) is None
+    ):
+        raise EditError(
+            f"Edit {index}: unknown highlight {wanted.highlight!r}. Use a color name such as "
+            'yellow or 노랑, a code such as "#FFFF00", or "none" to remove it.',
+            index,
+        )
+
+
+def _apply_format(shape: etree._Element, wanted: TextFormat) -> None:
+    """글자 모양(``hh:charPr``) 사본에 서식을 입힌다. 형광펜은 글자 음영(``shadeColor``)으로 쓴다."""
+
+    def child(name: str) -> etree._Element | None:
+        return next((e for e in shape if _is(e, name, _HH)), None)
+
+    def ensure(name: str, **attributes: str) -> etree._Element:
+        found = child(name)
+        if found is None:
+            found = shape.makeelement(f"{{{etree.QName(shape).namespace}}}{name}", attributes)
+            shape.append(found)
+        return found
+
+    for flag, name in ((wanted.bold, "bold"), (wanted.italic, "italic")):
+        if flag is True:
+            ensure(name)
+        elif flag is False and (found := child(name)) is not None:
+            shape.remove(found)
+    text_color = shape.get("textColor", "#000000")
+    if wanted.underline is not None:
+        line = ensure("underline", shape="SOLID", color=text_color)
+        line.set("type", "BOTTOM" if wanted.underline else "NONE")
+    if wanted.strike is not None:
+        strike = ensure("strikeout", color=text_color)
+        strike.set("shape", "SOLID" if wanted.strike else "NONE")
+    if wanted.color is not None:
+        name = wanted.color.strip()
+        shape.set("textColor", "#000000" if name.lower() in _AUTO_COLORS else _color(name) or "")
+    if wanted.highlight is not None:
+        name = wanted.highlight.strip()
+        shape.set("shadeColor", "none" if name.lower() in _NO_HIGHLIGHT else _color(name) or "")
+    rank = {name: position for position, name in enumerate(_CHAR_PR_ORDER)}
+    children = list(shape)
+    ordered = sorted(children, key=lambda e: rank.get(_local(e), len(rank)))
+    if ordered != children:
+        for element in children:
+            shape.remove(element)
+        shape.extend(ordered)
+
+
+def _shape_key(shape: etree._Element) -> bytes:
+    """``id`` 를 뺀 글자 모양의 비교 열쇠 (같은 모양을 다시 만들지 않으려고)."""
+    copy = deepcopy(shape)
+    copy.attrib.pop("id", None)
+    copy.tail = None
+    for element in copy.iter():
+        element.tail = None
+        if element.text is not None and not element.text.strip():
+            element.text = None
+    return etree.tostring(copy, method="c14n")
+
+
+def _restyle(
+    paragraph: etree._Element, start: int, length: int, derive: Callable[[str], str]
+) -> int:
+    """문단 글자 ``[start, start + length)`` 의 글자 모양 번호를 ``derive(옛 번호)`` 로 바꾼다.
+
+    범위가 run 일부에 걸치면 run 을 앞·가운데·뒤로 나눈다. 개체(벽)는 건너뛴다. 바꾼 문단은 줄 배치 캐시를
+    지운다 (글자 폭이 달라질 수 있다).
+
+    Returns:
+        글자 모양이 실제로 바뀐 run 조각 수.
+    """
+    layout = _layout(paragraph)
+    groups: list[list] = []  # [run, 첫 조각, 마지막 조각]
+    for glyph in layout.glyphs[start : start + length]:
+        if glyph.wall:
+            continue
+        if groups and groups[-1][0] is glyph.run:
+            groups[-1][2] = glyph.index
+        else:
+            groups.append([glyph.run, glyph.index, glyph.index])
+    changed = 0
+    for run, low, high in reversed(groups):
+        old = run.get("charPrIDRef", "0")
+        new = derive(old)
+        if new == old:
+            continue
+        tokens = layout.tokens[run]
+        for key, part in (
+            (old, tokens[:low]),
+            (new, tokens[low : high + 1]),
+            (old, tokens[high + 1 :]),
+        ):
+            if not part:
+                continue
+            piece = _make(run, "run")
+            for name, value in run.attrib.items():
+                if name not in _TEMPORARY:
+                    piece.set(name, value)
+            piece.set("charPrIDRef", key)
+            run.addprevious(piece)
+            _write_run(piece, part)
+        paragraph.remove(run)
+        changed += 1
+    if changed:
+        _drop_cache(paragraph)
+    return changed
 
 
 # --- 표 격자 ---------------------------------------------------------------------------------------

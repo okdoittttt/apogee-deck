@@ -180,7 +180,7 @@ async def test_edit_without_storage(monkeypatch):
 
 def test_edit_schema_describes_edits():
     schema = document_tools.make_edit_document(Settings()).tool_call_schema.model_json_schema()
-    assert set(schema["properties"]) == {"document_id", "edits", "track_changes"}
+    assert set(schema["properties"]) == {"document_id", "edits", "track_changes", "mark_changes"}
     edit = schema["$defs"]["DocumentEdit"]
     assert set(edit["properties"]) == {
         "op",

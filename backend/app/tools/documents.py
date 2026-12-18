@@ -636,7 +636,7 @@ class DocumentEdit(BaseModel):
             "paragraph of that table)]: writes new_text into the table cell right of the cell "
             "with that label (below it when the label is in the last column), replacing what "
             "was there; insert_paragraph, delete_paragraph and move_paragraph [paragraph, "
-            "position, target]; insert_row and delete_row. The other kinds are for Word "
+            "position, target]; insert_row and delete_row; format. The other kinds are for Word "
             "documents only. "
             "Slides (PowerPoint only; slide is the slide number in the view): add_slide [layout, "
             "slide? (default: at the end), position?, new_text? (first line: the title, other "
@@ -957,6 +957,7 @@ def make_edit_document(settings: Settings) -> BaseTool:
         edits: list[DocumentEdit],
         config: RunnableConfig,
         track_changes: bool | None = None,
+        mark_changes: bool | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Edit a TXT, MD, CSV, Word (DOCX), PowerPoint (PPTX) or Hangul (HWPX) document here.
 
@@ -964,8 +965,9 @@ def make_edit_document(settings: Settings) -> BaseTool:
         converted to HWPX) keep their formatting and layout: you can replace text (in
         paragraphs, table cells, headers and footers, footnotes, endnotes, text boxes and
         captions, including filling an empty cell), fill a form cell by its label (fill_cell),
-        insert, delete and move paragraphs, and insert and delete table rows; new paragraphs
-        and rows copy the look of their neighbours. PowerPoint presentations keep their
+        insert, delete and move paragraphs, insert and delete table rows, and change character
+        formatting (format); new paragraphs and rows copy the look of their neighbours.
+        PowerPoint presentations keep their
         formatting and layout: you can change the text of slides, tables and speaker notes,
         add, delete, merge or re-level paragraphs inside a text box, add slides (from a layout,
         or drawn like create_presentation with slide_spec: tables, numbers, cards, steps …),
@@ -1007,6 +1009,10 @@ def make_edit_document(settings: Settings) -> BaseTool:
                 shown in the result) that the user can accept or reject in Word. Inserting or
                 deleting table columns cannot be tracked and fails. false makes the changes
                 directly; leave it unset to follow the document's own Word setting.
+            mark_changes: Hangul (HWPX, HWP) documents only. Set it to true when the user wants
+                to see what you changed (for example "수정한 곳은 빨간색으로", "mark the
+                changes", "so I can review them"): the replaced and new text is colored red, as
+                Korean document reviews do. Deleted text is not marked.
         """
         parsed = [DocumentEdit.model_validate(e) if isinstance(e, dict) else e for e in edits]
         project = (config.get("configurable") or {}).get("project")
@@ -1053,6 +1059,7 @@ def make_edit_document(settings: Settings) -> BaseTool:
                     max_bytes=settings.document_max_bytes,
                     parse_wait=settings.document_edit_parse_wait_seconds,
                     track_changes=track_changes,
+                    mark_changes=bool(mark_changes),
                     author=settings.document_edit_author,
                     project_id=project.id if project is not None else None,
                 )

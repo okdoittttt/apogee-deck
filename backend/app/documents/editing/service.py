@@ -38,7 +38,7 @@ from app.documents.editing import hwp, text
 from app.documents.editing.docx import DEFAULT_AUTHOR, DocxDocument
 from app.documents.editing.docx_create import build_docx
 from app.documents.editing.docx_objects import ImageData
-from app.documents.editing.hwpx import HwpxDocument
+from app.documents.editing.hwpx import MARK_FORMAT, HwpxDocument
 from app.documents.editing.pptx import PptxDocument
 from app.documents.editing.pptx_create import SlideContent, Table, TableSource, build_presentation
 from app.documents.editing.text import Change, Edit, EditError, TextShape
@@ -463,6 +463,7 @@ async def create_revision(
     track_changes: bool | None = None,
     author: str = DEFAULT_AUTHOR,
     project_id: uuid.UUID | None = None,
+    mark_changes: bool = False,
 ) -> Revision:
     """문서에 수정을 적용해 수정본을 만든다. 원본은 바꾸지 않는다.
 
@@ -489,6 +490,8 @@ async def create_revision(
         author: DOCX 추적 기록·메모의 작성자.
         project_id: 대화가 속한 프로젝트 ID (서버가 정한 값). 그 프로젝트 문서의 그림(``img:<id>``)만 넣을
             수 있다.
+        mark_changes: 한글(HWPX·HWP) 문서에서 바꾸거나 새로 넣은 글자를 빨간색으로 표시할지. 다른 형식에서
+            ``True`` 면 오류.
 
     Returns:
         만든 수정본.
@@ -512,6 +515,11 @@ async def create_revision(
     content: str | None
     tracked = False
     notes: list[str] = []
+    if mark_changes and not isinstance(loaded, EditableHwpx):
+        raise EditError(
+            "mark_changes only works for Hangul (HWPX, HWP) documents. For Word documents use "
+            "track_changes; for other files edit without it."
+        )
     kind, mime_type = source.kind, source.mime_type
     filename = revision_filename(source.filename, source.revision + 1)
     if isinstance(loaded, EditableDocx):
@@ -548,12 +556,21 @@ async def create_revision(
         if track_changes:
             raise EditError(
                 "Tracked changes are not available for Hangul (HWPX) documents yet. Edit this "
-                "document without track_changes."
+                "document without track_changes; to let the user see what changed, set "
+                "mark_changes to color the changed text red."
             )
-        changes, failures = loaded.document.apply_some(edits)
+        changes, failures = loaded.document.apply_some(
+            edits, mark=MARK_FORMAT if mark_changes else None
+        )
         if not changes:
             raise text.combine_failures(failures)
         new_data = loaded.document.to_bytes()
+        if mark_changes:
+            notes.append(
+                "The changed and new text is colored red so the user can find it (deleted text is "
+                "not marked). To finish the document, the user can make it black again in Hangul, "
+                "or you can with op format and color auto."
+            )
         if loaded.converted:
             kind, mime_type = DocumentKind.HWPX, MIME_TYPES[DocumentKind.HWPX]
             filename = hwpx_filename(filename)

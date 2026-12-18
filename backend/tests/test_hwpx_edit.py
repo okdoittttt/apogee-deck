@@ -432,6 +432,7 @@ def test_ops_list():
     assert hwpx.HWPX_OPS == (
         "replace",
         "fill_cell",
+        "format",
         "insert_paragraph",
         "delete_paragraph",
         "move_paragraph",
