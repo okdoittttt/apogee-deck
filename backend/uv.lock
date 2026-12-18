@@ -57,6 +57,7 @@ dependencies = [
     { name = "psycopg", extra = ["binary", "pool"] },
     { name = "pydantic-settings" },
     { name = "pypdfium2" },
+    { name = "python-hwpx" },
     { name = "python-multipart" },
     { name = "pyyaml" },
     { name = "requests" },
@@ -72,7 +73,6 @@ dev = [
     { name = "import-linter" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
-    { name = "python-hwpx" },
     { name = "ruff" },
 ]
 
@@ -101,6 +101,7 @@ requires-dist = [
     { name = "psycopg", extras = ["binary", "pool"], specifier = ">=3.3.9" },
     { name = "pydantic-settings", specifier = ">=2.4" },
     { name = "pypdfium2", specifier = ">=5.14.0" },
+    { name = "python-hwpx", specifier = "==7.1.0" },
     { name = "python-multipart", specifier = ">=0.0.33" },
     { name = "pyyaml", specifier = ">=6.0.3" },
     { name = "requests", specifier = ">=2.34.2" },
@@ -116,7 +117,6 @@ dev = [
     { name = "import-linter", specifier = ">=2.15" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-asyncio", specifier = ">=1.5.0" },
-    { name = "python-hwpx", specifier = "==7.1.0" },
     { name = "ruff", specifier = ">=0.6" },
 ]
 

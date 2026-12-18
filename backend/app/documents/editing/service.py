@@ -34,7 +34,7 @@ from sqlalchemy.orm import defer
 
 from app.core.storage import ObjectNotFoundError, ObjectStorage
 from app.documents import service as documents
-from app.documents.editing import text
+from app.documents.editing import hwp, text
 from app.documents.editing.docx import DEFAULT_AUTHOR, DocxDocument
 from app.documents.editing.docx_create import build_docx
 from app.documents.editing.docx_objects import ImageData
@@ -51,7 +51,12 @@ logger = logging.getLogger(__name__)
 TEXT_KINDS = frozenset({DocumentKind.TXT, DocumentKind.MD, DocumentKind.CSV})
 """글자 그대로 고치는 텍스트 형식."""
 
-EDITABLE_KINDS = TEXT_KINDS | {DocumentKind.DOCX, DocumentKind.PPTX, DocumentKind.HWPX}
+EDITABLE_KINDS = TEXT_KINDS | {
+    DocumentKind.DOCX,
+    DocumentKind.PPTX,
+    DocumentKind.HWPX,
+    DocumentKind.HWP,
+}
 """지금 고칠 수 있는 형식."""
 
 NEW_DOCUMENT_KINDS = {
@@ -87,6 +92,7 @@ class Revision:
         failures: 적용하지 못한 수정의 이유 (영어, 수정 순서대로). 나머지 수정만 수정본에 들어갔다.
         tracked: 변경 내용 추적으로 남겼는지 (DOCX). 사용자가 Word 에서 하나씩 수락·거절할 수 있다.
         author: 추적 기록·메모의 작성자 (DOCX).
+        notes: 결과에 덧붙일 설명 (영어, 예: 옛 한글 형식에서 HWPX 로 바꿨다는 것).
     """
 
     id: uuid.UUID
@@ -100,6 +106,7 @@ class Revision:
     failures: list[str] = field(default_factory=list)
     tracked: bool = False
     author: str = ""
+    notes: list[str] = field(default_factory=list)
 
 
 def revision_filename(filename: str, revision: int) -> str:
@@ -121,6 +128,29 @@ def revision_filename(filename: str, revision: int) -> str:
     suffix = f" (수정 {revision})" + (f".{ext}" if ext else "")
     stem = _REVISION_SUFFIX.sub("", stem)
     return stem[: max(FILENAME_LIMIT - len(suffix), 1)] + suffix
+
+
+def hwpx_filename(filename: str) -> str:
+    """옛 한글 형식(``.hwp``) 이름을 HWPX 이름으로 (``"지침 (수정 2).hwp"`` → ``"지침 (수정 2).hwpx"``)."""
+    stem, dot, ext = filename.rpartition(".")
+    if dot and stem and ext.lower() == "hwp":
+        return f"{stem}.hwpx"
+    return f"{filename}.hwpx"
+
+
+def hwp_note(lost: Sequence[str]) -> str:
+    """HWP 를 HWPX 로 바꿔 고쳤다는 결과 설명 (영어). 변환에서 빠진 것이 있으면 함께 알린다."""
+    note = (
+        "The original was in the older Hangul format (HWP): it was converted to HWPX, so this "
+        "version and later ones are .hwpx files. Tell the user that Hangul opens them the same "
+        "way"
+    )
+    if lost:
+        note += (
+            f", and that the conversion left out {', '.join(lost)}: ask them to check those in "
+            "Hangul"
+        )
+    return note + "."
 
 
 _IMAGE_REF = re.compile(
@@ -280,11 +310,15 @@ class EditableHwpx:
 
     Attributes:
         source: 고칠 문서 행 (본문 ``content`` 는 읽지 않았다).
-        document: 원본 바이트로 연 HWPX.
+        document: 원본 바이트로 연 HWPX. 원본이 옛 한글 형식(HWP)이면 HWPX 로 바꾼 것.
+        converted: 원본이 HWP 라서 HWPX 로 바꿨는지. 수정본은 ``.hwpx`` 로 저장한다.
+        lost: HWP 를 바꿀 때 빠진 것 (영어 이름).
     """
 
     source: Document
     document: HwpxDocument
+    converted: bool = False
+    lost: tuple[str, ...] = ()
 
 
 Editable = EditableText | EditableDocx | EditablePptx | EditableHwpx
@@ -314,12 +348,12 @@ async def load_editable(
 
     Returns:
         텍스트 형식이면 ``EditableText``, DOCX 면 ``EditableDocx``, PPTX 면 ``EditablePptx``,
-        HWPX 면 ``EditableHwpx``.
+        HWPX·HWP 면 ``EditableHwpx`` (HWP 는 HWPX 로 바꿔서 연다).
 
     Raises:
         EditError: 문서가 없거나 다른 대화·프로젝트의 문서일 때, 고칠 수 없는 형식이거나 준비되지
             않았을 때, 원본이 저장소에서 지워졌을 때, 원본을 열 수 없을 때 (텍스트: 줄바꿈이 섞였거나
-            UTF-8 이 아님, DOCX·PPTX: 손상·매크로, HWPX: 손상·암호).
+            UTF-8 이 아님, DOCX·PPTX: 손상·매크로, HWPX: 손상·암호, HWP: 손상·암호·배포용·변환 실패).
     """
     doc_id, conv_id = _parse_id(document_id), _parse_id(conversation_id)
     if doc_id is None or conv_id is None:
@@ -335,16 +369,16 @@ async def load_editable(
     )
     if source is None:
         raise _not_found(document_id)
-    if source.kind in (DocumentKind.HWP, DocumentKind.HWPML):
+    if source.kind == DocumentKind.HWPML:
         raise EditError(
-            "Hangul documents saved in the older HWP format cannot be edited yet. Ask the user "
-            "to open the file in Hangul, save it as HWPX (File > Save As > .hwpx) and attach that "
-            "file instead."
+            "Hangul documents saved as XML (HWPML) cannot be edited. Ask the user to open the "
+            "file in Hangul, save it as HWPX (File > Save As > .hwpx) and attach that file "
+            "instead."
         )
     if source.kind not in EDITABLE_KINDS:
         raise EditError(
             f"Editing {source.kind.upper()} documents is not supported yet. Only TXT, MD, CSV, "
-            "Word (DOCX), PowerPoint (PPTX) and Hangul (HWPX) documents can be edited."
+            "Word (DOCX), PowerPoint (PPTX) and Hangul (HWPX, HWP) documents can be edited."
         )
     if source.status != "ready" and source.created_by != "agent":
         raise EditError(
@@ -364,6 +398,10 @@ async def load_editable(
         return EditablePptx(source, PptxDocument.from_bytes(data))
     if source.kind == DocumentKind.HWPX:
         return EditableHwpx(source, HwpxDocument.from_bytes(data))
+    if source.kind == DocumentKind.HWP:
+        converted = await asyncio.to_thread(hwp.to_hwpx, data)
+        document = HwpxDocument.from_bytes(converted.data)
+        return EditableHwpx(source, document, converted=True, lost=converted.lost)
     decoded, shape = text.decode(data)
     return EditableText(source, decoded, shape)
 
@@ -473,6 +511,9 @@ async def create_revision(
         )
     content: str | None
     tracked = False
+    notes: list[str] = []
+    kind, mime_type = source.kind, source.mime_type
+    filename = revision_filename(source.filename, source.revision + 1)
     if isinstance(loaded, EditableDocx):
         tracked = loaded.document.tracks_revisions if track_changes is None else track_changes
         images = await project_images(session, storage, project_id, image_refs(edits))
@@ -513,6 +554,10 @@ async def create_revision(
         if not changes:
             raise text.combine_failures(failures)
         new_data = loaded.document.to_bytes()
+        if loaded.converted:
+            kind, mime_type = DocumentKind.HWPX, MIME_TYPES[DocumentKind.HWPX]
+            filename = hwpx_filename(filename)
+            notes.append(hwp_note(loaded.lost))
         if problems := loaded.document.check(new_data):
             # 우리 코드의 문제다. 깨진 파일을 사용자에게 주지 않는다.
             logger.error("HWPX 수정본 구조 검사 실패 (%s): %s", source.id, problems)
@@ -550,9 +595,9 @@ async def create_revision(
         source_document_id=source.id,
         revision=revision,
         created_by="agent",
-        filename=revision_filename(source.filename, revision),
-        kind=source.kind,
-        mime_type=source.mime_type,
+        filename=filename,
+        kind=kind,
+        mime_type=mime_type,
         size_bytes=len(new_data),
         sha256=hashlib.sha256(new_data).hexdigest(),
         status=status,
@@ -578,6 +623,7 @@ async def create_revision(
         failures=[str(f) for f in failures],
         tracked=tracked,
         author=author if tracked else "",
+        notes=notes,
     )
 
 

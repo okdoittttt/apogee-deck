@@ -362,6 +362,11 @@ def make_view_document_for_edit(settings: Settings) -> BaseTool:
                 f"\n(문서 정보: 구역 {info['sections']}개 · 표 {info['tables']}개 · "
                 f"그림 {info['pictures']}개)"
             )
+            if loaded.converted:
+                header += (
+                    "\n(This file is in the older Hangul format (HWP). It is shown converted to "
+                    "HWPX, and an edit saves the new version as a .hwpx file.)"
+                )
         else:
             view = numbered_lines(loaded.text, start, limit, max_chars, query=query)
             unit, legend = "line", ""
@@ -903,6 +908,7 @@ def _format_revision(revision: editing.Revision) -> str:
             "Paragraph numbers changed in the new version: call view_document_for_edit on it "
             "before using paragraph labels again."
         )
+    lines.extend(revision.notes)
     if revision.failures:
         lines.append("Not applied (these edits were skipped; the others were saved):")
         lines.extend(f"- {failure}" for failure in revision.failures)
@@ -951,11 +957,11 @@ def make_edit_document(settings: Settings) -> BaseTool:
     ) -> tuple[str, dict[str, Any]]:
         """Edit a TXT, MD, CSV, Word (DOCX), PowerPoint (PPTX) or Hangul (HWPX) document here.
 
-        Text files are changed by replacing text. Hangul (HWPX) documents keep their formatting
-        and layout: you can replace text (in paragraphs, table cells, headers and footers,
-        including filling an empty cell), fill a form cell by its label (fill_cell), insert,
-        delete and move paragraphs, and insert and delete table rows; new paragraphs and rows
-        copy the look of their neighbours. PowerPoint presentations keep their
+        Text files are changed by replacing text. Hangul documents (HWPX, and HWP, which is
+        converted to HWPX) keep their formatting and layout: you can replace text (in
+        paragraphs, table cells, headers and footers, including filling an empty cell), fill a
+        form cell by its label (fill_cell), insert, delete and move paragraphs, and insert and
+        delete table rows; new paragraphs and rows copy the look of their neighbours. PowerPoint presentations keep their
         formatting and layout: you can change the text of slides, tables and speaker notes,
         add, delete, merge or re-level paragraphs inside a text box, add slides (from a layout,
         or drawn like create_presentation with slide_spec: tables, numbers, cards, steps …),

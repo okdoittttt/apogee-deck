@@ -40,6 +40,9 @@ dependencies = [
     "pillow>=13.0.0",
     # DOCX Markdown 각주(`[^1]`) 읽기 (2026-11-25, markdown-it-py 공식 플러그인. MIT)
     "mdit-py-plugins>=0.7.0",
+    # 옛 한글(HWP) → HWPX 변환과 변환 결과 열기 검사 (2026-12-17, Apache-2.0, 의존성은 lxml 뿐).
+    # API 가 자주 바뀌어 판을 고정한다. 판을 올리면 HWP 시험 문서 변환 결과를 다시 본다.
+    "python-hwpx==7.1.0",
 ]
 
 [dependency-groups]
@@ -49,7 +52,6 @@ dev = [
     "ruff>=0.6",
     # 계층 간 import 방향 검사 (make lint, 아래 [tool.importlinter])
     "import-linter>=2.15",
-    "python-hwpx==7.1.0",
 ]
 
 [tool.uv]

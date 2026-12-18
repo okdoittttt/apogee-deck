@@ -5,6 +5,7 @@
 버전을 고치려 하면 "더 새 버전이 있음" 안내로 새 버전을 쓰게 된다).
 """
 
+import asyncio
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -17,7 +18,7 @@ from sqlalchemy.orm import defer
 
 from app.core.storage import ObjectStorage
 from app.documents import service as documents
-from app.documents.editing import text
+from app.documents.editing import hwp, text
 from app.documents.editing.compare import Block, Unit, compare
 from app.documents.editing.docx import DocxDocument
 from app.documents.editing.hwpx import HwpxDocument
@@ -239,7 +240,9 @@ def units_of(kind: str, data: bytes) -> tuple[list[Unit], str]:
             if p.text.strip()
         ]
         return units, "paragraph"
-    if kind == DocumentKind.HWPX:
+    if kind in (DocumentKind.HWPX, DocumentKind.HWP):
+        if kind == DocumentKind.HWP:  # 수정본(HWPX)과 같은 문단 번호로 비교한다
+            data = hwp.to_hwpx(data).data
         paragraphs = HwpxDocument.from_bytes(data).paragraphs
         units = [Unit(f"p{p.number}", p.text, p.location) for p in paragraphs if p.text.strip()]
         return units, "paragraph"
@@ -280,7 +283,7 @@ async def compare_with_previous(
                 Document.conversation_id == doc.conversation_id,
             )
         )
-    paragraphed = (DocumentKind.DOCX, DocumentKind.PPTX, DocumentKind.HWPX)
+    paragraphed = (DocumentKind.DOCX, DocumentKind.PPTX, DocumentKind.HWPX, DocumentKind.HWP)
     unit = "paragraph" if doc.kind in paragraphed else "line"
     pptx = doc.kind == DocumentKind.PPTX
     if previous is None:
@@ -291,7 +294,8 @@ async def compare_with_previous(
     new_data = await storage.get(doc.storage_key)
     old_data = await storage.get(previous.storage_key)
     new_units, unit = units_of(doc.kind, new_data)
-    old_units, _ = units_of(previous.kind, old_data)
+    # HWP 원본은 HWPX 로 바꿔서 비교한다 (CPU 를 쓰므로 이벤트 루프 밖에서).
+    old_units, _ = await asyncio.to_thread(units_of, previous.kind, old_data)
     blocks = compare(old_units, new_units)
     if pptx and previous.kind == DocumentKind.PPTX:
         slides, removed = compare_slides(new_data, old_data)

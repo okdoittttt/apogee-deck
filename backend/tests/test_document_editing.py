@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from editing_fakes import CONVERSATION, USER, FakeSession, FakeStorage, source_doc
-from hwpx_fixture import cell, p, r, simple, t, table
+from hwpx_fixture import cell, p, r, simple, t, table, to_hwp
 
 from app.documents.editing import service as editing_service
 from app.documents.editing.docx import DocxDocument
@@ -128,10 +128,14 @@ async def test_unsupported_kind(kind):
         await revise(source_doc(kind=kind), b"x", [Edit("x", "y")])
 
 
-@pytest.mark.parametrize("kind", ["hwp", "hwpml"])
-async def test_old_hangul_files_ask_for_hwpx(kind):
+async def test_hwpml_files_ask_for_hwpx():
     with pytest.raises(EditError, match="save it as HWPX"):
-        await revise(source_doc(kind=kind), b"x", [Edit("x", "y")])
+        await revise(source_doc(kind="hwpml"), b"x", [Edit("x", "y")])
+
+
+async def test_unreadable_hwp_files_ask_for_hwpx():
+    with pytest.raises(EditError, match="could not be read.*save it as HWPX"):
+        await revise(source_doc(kind="hwp"), b"x" * 600, [Edit("x", "y")])
 
 
 @pytest.mark.parametrize("status", ["processing", "failed"])
@@ -440,3 +444,66 @@ async def test_hwpx_broken_result_is_not_saved(monkeypatch):
     monkeypatch.setattr(HwpxDocument, "check", lambda self, saved: ["Contents/x.xml is broken"])
     with pytest.raises(EditError, match="failed an internal structure check"):
         await revise_hwpx([Edit("사업", "과제")])
+
+
+async def revise_hwp(edits):
+    source = source_doc(kind="hwp", filename="지침.hwp", mime_type="application/x-hwp")
+    storage = FakeStorage({source.storage_key: to_hwp(HWPX)})
+    session = FakeSession(source, later=["ready"])
+    revision = await create_revision(
+        session,
+        storage,
+        document_id=str(source.id),
+        conversation_id=str(CONVERSATION),
+        edits=edits,
+        max_bytes=10_000_000,
+        parse_wait=5.0,
+    )
+    return revision, session, storage
+
+
+async def test_hwp_is_converted_and_saved_as_hwpx(monkeypatch):
+    calls = fake_parse(monkeypatch)
+    revision, session, storage = await revise_hwp([Edit("축산과", "축산환경과")])
+    (doc,) = session.added
+    assert (doc.filename, doc.kind, doc.mime_type) == (
+        "지침 (수정 2).hwpx",
+        "hwpx",
+        HWPX_MIME,
+    )
+    saved = storage.objects[doc.storage_key]
+    assert "[p4] (표1 1행 2열) 축산환경과" in HwpxDocument.from_bytes(saved).view(1, 99).text
+    assert calls == [(doc.id, saved, "hwpx", doc.filename)]
+    assert revision.kind == "hwpx"
+    assert "converted to HWPX" in revision.notes[0]
+
+
+async def test_hwp_conversion_refusals(monkeypatch):
+    from hwpx.errors import Hwp5Error
+
+    from app.documents.editing import hwp
+
+    def refuse(code):
+        def fake(data):
+            raise Hwp5Error("no", code=code)
+
+        return fake
+
+    monkeypatch.setattr(hwp, "convert", refuse("hwp5-distribution"))
+    with pytest.raises(EditError, match="distribution"):
+        hwp.to_hwpx(b"x")
+    monkeypatch.setattr(hwp, "convert", refuse("hwp5-password"))
+    with pytest.raises(EditError, match="password"):
+        hwp.to_hwpx(b"x")
+
+
+async def test_hwp_conversion_that_hangul_would_refuse_is_not_used(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.documents.editing import hwp
+
+    monkeypatch.setattr(
+        hwp, "validate_editor_open_safety", lambda data: SimpleNamespace(ok=False, summary="bad")
+    )
+    with pytest.raises(EditError, match="opens safely.*save it as HWPX"):
+        hwp.to_hwpx(to_hwp(HWPX))

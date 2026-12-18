@@ -6,6 +6,7 @@
 """
 
 import io
+import warnings
 import zipfile
 
 HP = "http://www.hancom.co.kr/hwpml/2011/paragraph"
@@ -175,3 +176,14 @@ def build(*sections: str, encrypted: bool = False, order: list[int] | None = Non
 def simple(*paragraphs: str) -> bytes:
     """구역 하나짜리 HWPX."""
     return build(section(*paragraphs))
+
+
+def to_hwp(hwpx: bytes) -> bytes:
+    """HWPX 를 옛 한글 형식(HWP 5.0)으로 바꾼 파일 내용 (python-hwpx 의 HWP 쓰기, 시험 ``.hwp`` 용)."""
+    import hwpx as python_hwpx
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        buffer = io.BytesIO()
+        python_hwpx.HwpxDocument.open(hwpx).save(buffer, format="hwp")
+    return buffer.getvalue()
