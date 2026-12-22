@@ -17,7 +17,11 @@ MAX_ZIP_RATIO = 100
 """ZIP 기반 문서(DOCX, XLSX, PPTX, HWPX)의 압축 폭탄 검사 기준. 압축을 풀기 전에 목록만 본다."""
 
 _CFB_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
-_HWP5_SIGNATURE = "HWP Document File".encode("utf-16-le")
+_HWP5_SIGNATURE = b"HWP Document File" + bytes(15)
+"""HWP 5.0 의 ``FileHeader`` 스트림 첫 32바이트: ASCII 서명과 0 채움.
+
+스트림 자리는 파일마다 달라서 전체에서 찾는다. 채움까지 봐서 본문에 같은 글자가 든 다른 CFB 문서와 구별한다.
+"""
 
 
 class DocumentKind(StrEnum):
@@ -162,7 +166,7 @@ def detect(data: bytes, filename: str) -> DetectedFormat:
     elif data.startswith(b"PK\x03\x04"):
         kind = _detect_zip(data)
     elif data.startswith(_CFB_MAGIC):
-        if _HWP5_SIGNATURE not in data[: 64 * 1024]:
+        if _HWP5_SIGNATURE not in data:
             raise UnsupportedDocumentError(
                 "지원하지 않는 문서 형식입니다. 예전 MS Office 문서(.doc, .xls, .ppt)는 "
                 "새 형식(.docx, .xlsx, .pptx)으로 저장해서 올려 주세요."

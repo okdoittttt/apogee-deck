@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 import subprocess_targets
 from fastapi import HTTPException
+from hwpx_fixture import p, r, simple, t, to_hwp
 from pdf_fixture import MEETING_LAYOUT, layout_pdf, text_pdf
 from starlette.datastructures import Headers, UploadFile
 
@@ -91,8 +92,19 @@ def test_rejects_empty_and_old_office_and_non_utf8():
 
 
 def test_detects_hwp5_binary():
-    data = formats._CFB_MAGIC + bytes(100) + formats._HWP5_SIGNATURE + bytes(100)
+    # 서명 상수를 다시 쓰지 않고 실제 HWP 파일 구조로 확인한다 (상수가 틀려도 통과한 적이 있다).
+    data = to_hwp(simple(p(r(t("사업 개요")))))
     assert detect(data, "a.hwp").kind == DocumentKind.HWP
+    # FileHeader 스트림은 파일 뒤쪽에 있을 수도 있다.
+    header = b"HWP Document File".ljust(32, b"\0")
+    far = formats._CFB_MAGIC + bytes(200_000) + header + bytes(100)
+    assert detect(far, "a.hwp").kind == DocumentKind.HWP
+
+
+def test_other_cfb_mentioning_the_hwp_signature_is_not_hwp():
+    data = formats._CFB_MAGIC + bytes(600) + b"HWP Document File format notes" + bytes(100)
+    with pytest.raises(UnsupportedDocumentError, match="새 형식"):
+        detect(data, "old.doc")
 
 
 def test_rejects_zip_bomb(monkeypatch):
