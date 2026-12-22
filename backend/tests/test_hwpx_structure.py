@@ -269,7 +269,7 @@ def test_insert_row_after_and_before():
     tbl = first_table(result)
     assert tbl.get("rowCnt") == "4"
     assert tbl.find(f"{{{HP}}}sz").get("height") == "3000"
-    result = edit(GRID, Edit(op="insert_row", paragraph="p4", position="before", cells=["박"]))
+    result = edit(GRID, Edit(op="insert_row", paragraph="p4", position="before", cells=["박", ""]))
     assert [c[4] for c in cells_of(result)][2:4] == ["박", ""]
 
 
@@ -327,11 +327,42 @@ def test_insert_row_inside_a_vertically_merged_cell_extends_it():
     assert merged.find(f"{{{HP}}}cellSz").get("height") == "2000"
 
 
+def test_insert_row_at_the_end_of_a_merged_cell():
+    data = simple(
+        p(
+            r(
+                table(
+                    [cell(0, 0, p(r(t("조성비"))), rows=2), cell(0, 1, p(r(t("가"))))],
+                    [cell(1, 1, p(r(t("나"))))],
+                    [cell(2, 0, p(r(t("합계")))), cell(2, 1, p(r(t("다"))))],
+                )
+            )
+        )
+    )
+    # 값이 모자라면 왼쪽 열로 밀려 들어가지 않게 거절하고, 새 행이 합친 칸 밖이라고 알린다.
+    with pytest.raises(EditError, match="merged cell '조성비' ends just above"):
+        edit(data, Edit(op="insert_row", paragraph="p4", cells=["새"]))
+    document = open_doc(data)
+    (change,) = document.apply_edits([Edit(op="insert_row", paragraph="p4", cells=["", "새"])])
+    assert "was not extended" in change.note
+    assert cells_of(saved(document))[:5] == [
+        (0, 0, 2, 1, "조성비"),
+        (0, 1, 1, 1, "가"),
+        (1, 1, 1, 1, "나"),
+        (2, 0, 1, 1, ""),
+        (2, 1, 1, 1, "새"),
+    ]
+
+
 def test_insert_row_refusals():
     with pytest.raises(EditError, match="cells must list"):
         edit(GRID, Edit(op="insert_row", paragraph="p4", cells=[" "]))
-    with pytest.raises(EditError, match="has only 2 cells"):
+    with pytest.raises(
+        EditError, match="the new row has 2 cells: column 1 '이름' | column 2 '전화'"
+    ):
         edit(GRID, Edit(op="insert_row", paragraph="p4", cells=["a", "b", "c"]))
+    with pytest.raises(EditError, match="cells has 1 values, but the new row has 2 cells"):
+        edit(GRID, Edit(op="insert_row", paragraph="p4", cells=["a"]))
     with pytest.raises(EditError, match="not in a table cell"):
         edit(GRID, Edit(op="insert_row", paragraph="p1", cells=["a"]))
     broken = simple(p(r(table([cell(0, 0, p(r(t("가"))))], [cell(5, 0, p(r(t("나"))))]))))

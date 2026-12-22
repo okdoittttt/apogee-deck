@@ -767,7 +767,8 @@ class DocumentEdit(BaseModel):
         default=None,
         description=(
             "Cell values: a new row from left to right, or a new column from top to bottom "
-            f"(including the header row). Use {LINE_BREAK} for a line break inside a cell."
+            f"(including the header row). Use {LINE_BREAK} for a line break inside a cell. In a "
+            'Hangul table give every cell of the new row a value, "" for an empty one.'
         ),
     )
     whole_section: bool = Field(

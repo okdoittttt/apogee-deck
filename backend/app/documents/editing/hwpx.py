@@ -1552,7 +1552,9 @@ class HwpxDocument:
     def _insert_row(self, index: int, edit: Edit) -> Change:
         """표 행 앞이나 뒤에 행을 넣는다. 칸 모양은 이웃 행을 따르고 ``cells`` 값을 왼쪽부터 칸마다 넣는다.
 
-        위아래로 합친 칸 가운데에 넣으면 그 칸을 한 행 늘린다 (새 행에 그 자리 칸은 없다).
+        위아래로 합친 칸 가운데에 넣으면 그 칸을 한 행 늘린다 (새 행에 그 자리 칸은 없다). 합친 칸이 끝나는
+        자리에 넣으면 늘리지 않고 새 행이 자기 칸을 갖는다. ``cells`` 는 새 행의 칸 수와 같아야 한다: 모자라면 값이
+        왼쪽으로 밀려 다른 열에 들어가도 알 수 없기 때문이다.
         """
         paragraph, table, cells, label = self._row_of(index, edit)
         number = self._number(paragraph)
@@ -1600,12 +1602,21 @@ class HwpxDocument:
                 "row above, so a row cannot be inserted there.",
                 index,
             )
-        if len(values) > len(slots):
-            raise EditError(
-                f"Edit {index}: cells has {len(values)} values, but the new row has only "
-                f"{len(slots)} cells.",
-                index,
+        ended = [c for c in cells if c.rows > 1 and c.row + c.rows == boundary]
+        outside = ", ".join(repr(_shorten(_cell_text(c.element))) for c in ended)
+        if len(values) != len(slots):
+            columns_of = " | ".join(_column_name(cells, col) for _, col, _ in slots)
+            message = (
+                f"Edit {index}: cells has {len(values)} values, but the new row has {len(slots)} "
+                f"cells: {columns_of}. Give one value for each cell from left to right, with an "
+                'empty string ("") for a cell to leave empty.'
             )
+            if ended:
+                message += (
+                    f" The merged cell {outside} ends just above the new row, so the new row has "
+                    "its own cell in that column."
+                )
+            raise EditError(message, index)
         height = _row_height(cells, template)
         for c in cells:
             if c in crossing:
@@ -1618,8 +1629,7 @@ class HwpxDocument:
         for key, value in rows[0].attrib.items():
             if key not in _TEMPORARY:
                 new_row.set(key, value)
-        padded = values + [""] * (len(slots) - len(values))
-        for (source, col, span), value in zip(slots, padded, strict=True):
+        for (source, col, span), value in zip(slots, values, strict=True):
             new_cell = _new_cell(source, boundary, col, span, height, value)
             for written in _cell_paragraphs(new_cell):
                 self._mark_text(written, 0, len(_paragraph_text(written)))
@@ -1637,6 +1647,12 @@ class HwpxDocument:
             note += (
                 f" ({len(crossing)} cell(s) merged across rows were made one row taller, so the "
                 "new row has no cell of its own in those columns)"
+            )
+        if ended:
+            note += (
+                f"; the merged cell {outside} ends just above the new row and was not extended, so "
+                "the new row has its own cell in that column. Tell the user they can merge them "
+                "in Hangul if the row belongs to that group"
             )
         if paragraph.rigid:
             note += (
@@ -2094,6 +2110,18 @@ def _value_cell(cells: list[_Cell], label: _Cell) -> _Cell | None:
 def _cell_paragraphs(cell: etree._Element) -> Iterator[etree._Element]:
     """칸 자신의 문단들 (중첩 표 안 문단은 빼고)."""
     return (p for sub in _children(cell, "subList") for p in _children(sub, "p"))
+
+
+def _cell_text(cell: etree._Element) -> str:
+    """칸 안 문단 글자를 빈칸으로 이은 것 (안쪽 표의 글자는 빼고)."""
+    return " ".join(filter(None, (_paragraph_text(x).strip() for x in _cell_paragraphs(cell))))
+
+
+def _column_name(cells: list[_Cell], col: int) -> str:
+    """오류 메시지에 쓸 열 이름: 열 번호와 첫 행 글자 (``"column 2 '항목'"``)."""
+    top = _cell_at(cells, 0, col)
+    text = _shorten(_cell_text(top.element)) if top is not None else ""
+    return f"column {col + 1} {text!r}" if text else f"column {col + 1}"
 
 
 def _label_key(text: str) -> str:
