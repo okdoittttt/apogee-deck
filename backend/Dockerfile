@@ -18,6 +18,10 @@ RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev
 COPY scripts/prefetch_ocr_models.py ./scripts/
 RUN python scripts/prefetch_ocr_models.py
 
+COPY scripts/install_rhwp.sh ./scripts/
+RUN apt-get update && apt-get install -y --no-install-recommends curl fonts-noto-cjk fontconfig \
+    && sh scripts/install_rhwp.sh /usr/local/bin && rm -rf /var/lib/apt/lists/*
+
 COPY alembic.ini ./
 COPY migrations ./migrations
 COPY app ./app

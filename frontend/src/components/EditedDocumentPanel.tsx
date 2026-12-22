@@ -11,6 +11,7 @@ import {
   documentFileUrl,
   getDocumentChanges,
   getDocumentFile,
+  getDocumentPreview,
   getDocumentVersions,
   restoreDocumentVersion,
 } from "@/lib/api";
@@ -360,20 +361,35 @@ function TextPreview({ text, kind }: { text: string; kind: string }) {
   return <pre className="whitespace-pre-wrap break-words font-mono text-[12.5px] text-fg">{text}</pre>;
 }
 
-/** 한글(HWPX·HWP)은 브라우저에서 그릴 수 없어 미리보기 대신 안내만 보여 준다. */
-function HwpxNotice() {
+function HwpPreview({ documentId }: { documentId: string }) {
+  const [url, setUrl] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const controller = new AbortController();
+    let objectUrl = "";
+    getDocumentPreview(documentId, controller.signal).then((blob) => {
+      if (controller.signal.aborted) return;
+      objectUrl = URL.createObjectURL(blob);
+      setUrl(objectUrl);
+    }).catch((e: unknown) => {
+      if (!controller.signal.aborted) setError(messageOf(e));
+    });
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [documentId]);
+  if (error) return <p role="alert" className="mt-6 text-sm text-red-600">{error}</p>;
+  if (!url) return <Loading />;
   return (
-    <div className="mt-6 space-y-1 text-sm text-muted">
-      <p>한글(HWPX·HWP) 문서는 미리보기를 지원하지 않습니다.</p>
-      <p className="text-[12px] text-subtle">
-        파일을 내려받아 한글에서 열어 확인하세요. 바뀐 문단은 변경이력에서 볼 수 있습니다.
-      </p>
-    </div>
+    <object data={url} type="application/pdf" aria-label="한글 문서 미리보기" className="h-[75vh] w-full">
+      <a href={url} target="_blank" rel="noopener noreferrer">PDF 열기</a>
+    </object>
   );
 }
 
 function Preview({ documentId, kind }: { documentId: string; kind: string }) {
-  if (kind === "hwpx" || kind === "hwp") return <HwpxNotice />;
+  if (kind === "hwpx" || kind === "hwp") return <HwpPreview key={documentId} documentId={documentId} />;
   return <FilePreview documentId={documentId} kind={kind} />;
 }
 

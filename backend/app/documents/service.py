@@ -26,6 +26,7 @@ from app.documents import chunking, keywords
 from app.documents import elements as el
 from app.documents.formats import DocumentKind, detect, safe_filename
 from app.documents.parser import ParsedDocument, ParseError
+from app.documents.preview import preview_key
 from app.documents.reading import AttachedDocument, estimate_tokens, max_inline_chars
 from app.documents.worker import parse_in_subprocess
 from app.llm import embeddings, vision
@@ -662,6 +663,8 @@ async def delete_objects(keys: Iterable[str]) -> None:
     for key in keys:
         try:
             await storage.delete(key)
+            if key.startswith("documents/"):
+                await storage.delete(preview_key(key))
         except Exception:
             logger.warning("failed to delete attachment object %s", key, exc_info=True)
 

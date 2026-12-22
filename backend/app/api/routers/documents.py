@@ -1,7 +1,10 @@
 """첨부 문서 API: 올리기, 상태 조회, 원본 받기, 지우기, 버전 목록·비교·되돌리기."""
 
+import asyncio
 import logging
+import subprocess
 import uuid
+from datetime import UTC, datetime, timedelta
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, UploadFile
@@ -21,7 +24,7 @@ from app.api.schemas import (
 )
 from app.core.config import get_settings
 from app.core.storage import ObjectNotFoundError, get_storage
-from app.documents import service
+from app.documents import preview, service
 from app.documents.editing import versions
 from app.documents.editing.text import EditError
 from app.documents.formats import UnsupportedDocumentError
@@ -146,6 +149,53 @@ async def download_document(
             "Content-Disposition": f"attachment; filename*=UTF-8''{quote(doc.filename)}",
             "X-Content-Type-Options": "nosniff",
         },
+    )
+
+
+_preview_slots = asyncio.Semaphore(2)
+
+
+@router.get("/{document_id}/preview")
+async def preview_document(
+    document_id: uuid.UUID, session: SessionDep, user: ApprovedUser
+) -> Response:
+    """선택한 대화 문서 버전을 PDF로 변환하고 최초 요청 이후에는 저장된 결과를 반환한다."""
+    doc, _ = await _load(session, document_id, user)
+    if doc.kind not in {"hwp", "hwpx"} or doc.project_id is not None:
+        raise HTTPException(415, "한글 대화 문서만 PDF 미리보기를 지원합니다.")
+    expires = doc.created_at + timedelta(days=get_settings().attachment_retention_days)
+    if datetime.now(UTC) >= expires:
+        raise HTTPException(410, "문서 보관 기간이 지났습니다.")
+    storage = _storage_or_503()
+    key = preview.preview_key(doc.storage_key)
+    try:
+        pdf = await storage.get(key)
+    except ObjectNotFoundError:
+        async with _preview_slots:
+            # 다른 요청의 변환 완료와 문서 삭제를 같은 버전 행에서 직렬화한다.
+            locked = await session.scalar(
+                select(Document.id).where(Document.id == document_id).with_for_update()
+            )
+            if locked is None:
+                raise HTTPException(404, "Document not found")
+            try:
+                pdf = await storage.get(key)
+            except ObjectNotFoundError:
+                try:
+                    data = await storage.get(doc.storage_key)
+                except ObjectNotFoundError as exc:
+                    raise HTTPException(410, "원본 파일이 삭제되었습니다.") from exc
+                try:
+                    pdf = await asyncio.to_thread(preview.render_pdf, data, doc.kind)
+                except FileNotFoundError as exc:
+                    raise HTTPException(503, "PDF 변환기를 사용할 수 없습니다.") from exc
+                except (subprocess.SubprocessError, ValueError, OSError) as exc:
+                    raise HTTPException(422, "이 문서를 PDF로 변환하지 못했습니다.") from exc
+                await storage.put(key, pdf, "application/pdf")
+    if datetime.now(UTC) >= expires:
+        raise HTTPException(410, "문서 보관 기간이 지났습니다.")
+    return Response(
+        pdf, media_type="application/pdf", headers={"Cache-Control": "private, no-store"}
     )
 
 

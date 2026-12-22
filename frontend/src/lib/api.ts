@@ -510,6 +510,13 @@ export async function restoreDocumentVersion(id: string): Promise<DocumentVersio
   return res.json();
 }
 
+/** 선택한 한글 문서 버전의 PDF를 받는다. */
+export async function getDocumentPreview(id: string, signal: AbortSignal): Promise<Blob> {
+  const res = await apiFetch(`/api/documents/${id}/preview`, { signal });
+  if (!res.ok) throw new Error((await errorDetail(res)) || "PDF 미리보기를 열 수 없습니다.");
+  return res.blob();
+}
+
 /** 문서 원본 파일을 받는다 (미리보기용). */
 export async function getDocumentFile(id: string, signal?: AbortSignal): Promise<Blob> {
   const res = await apiFetch(`/api/documents/${id}/file`, { signal });
