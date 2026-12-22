@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from lxml import etree
 
 from app.documents.editing import diff, package
+from app.documents.editing.compare import word_parts
 from app.documents.editing.docx import (
     _COLORS,
     _HEX,
@@ -980,7 +981,9 @@ class HwpxDocument:
                 editor.replace(start, old, new)
             editor.commit()
             for order, start in enumerate(starts):
-                self._mark_text(paragraph.element, start + order * (len(new) - len(old)), len(new))
+                self._mark_changed(
+                    paragraph.element, start + order * (len(new) - len(old)), old, new
+                )
             self._changed(paragraph)
             count += len(starts)
             places.extend([number] * len(starts))
@@ -1121,6 +1124,28 @@ class HwpxDocument:
         return Change(
             index, places[0], len(places), "", "", kind="format", note=note, places=tuple(places)
         )
+
+    def _mark_changed(self, paragraph: etree._Element, start: int, old: str, new: str) -> None:
+        """바꾼 글자 중 달라진 낱말에만 고친 곳 표시를 입힌다.
+
+        모델이 ``old_text`` 에 앞뒤 글자를 넉넉히 넣어도 그대로인 글자는 칠하지 않는다. 낱말 단위는 화면의
+        변경이력과 같다 (``compare.word_parts``).
+
+        Args:
+            paragraph: 바꾼 문단 (``new`` 가 이미 들어 있다).
+            start: 문단 글자에서 ``new`` 가 시작하는 자리.
+            old: 바꾸기 전 글자.
+            new: 바꾼 글자.
+        """
+        if self._marking is None:
+            return
+        position = start
+        for part in word_parts(old, new):
+            if part.op == "delete":
+                continue
+            if part.op == "insert" and part.text.strip():
+                self._mark_text(paragraph, position, len(part.text))
+            position += len(part.text)
 
     def _mark_text(self, paragraph: etree._Element, start: int, length: int) -> None:
         """고친 곳 표시: 표시 서식이 켜져 있으면 문단 글자 ``[start, start + length)`` 에 입힌다."""

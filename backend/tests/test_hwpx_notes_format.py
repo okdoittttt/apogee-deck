@@ -220,6 +220,30 @@ def test_mark_colors_replaced_and_new_text_red():
     assert marked == {"홍길동": key, "김": key, "박": key}
 
 
+def test_mark_colors_only_the_changed_words():
+    text = "2. 사진 3장 이상, 심의 후 3장 제출"
+    data = simple(p(r(t(text))), p(r(t("3장 또는 3장"))))
+    document = open_doc(data)
+    document.apply_edits(
+        [
+            Edit(text, "2. 사진 5장 이상, 의결 후 3장 제출"),
+            Edit("3장", "10장", paragraph="p2", replace_all=True),
+        ],
+        mark=MARK_FORMAT,
+    )
+    result = saved(document)
+    red = re.search(r'<hh:charPr id="(\d+)"[^>]*textColor="#FF0000"', header_xml(result))
+    assert red is not None
+    colored = [x for x, key in runs_of(result, "사진") if key == red.group(1)]
+    assert colored == ["5장", "의결"]
+    colored = [x for x, key in runs_of(result, "또는") if key == red.group(1)]
+    assert colored == ["10장", "10장"]
+    # 지우기만 하면 칠할 글자가 없다.
+    result = open_doc(data)
+    result.apply_edits([Edit("사진 3장 이상", "사진 이상")], mark=MARK_FORMAT)
+    assert "#FF0000" not in header_xml(saved(result))
+
+
 def etree_root(data: bytes):
     from lxml import etree
 

@@ -1009,10 +1009,12 @@ def make_edit_document(settings: Settings) -> BaseTool:
                 shown in the result) that the user can accept or reject in Word. Inserting or
                 deleting table columns cannot be tracked and fails. false makes the changes
                 directly; leave it unset to follow the document's own Word setting.
-            mark_changes: Hangul (HWPX, HWP) documents only. Set it to true when the user wants
-                to see what you changed (for example "수정한 곳은 빨간색으로", "mark the
-                changes", "so I can review them"): the replaced and new text is colored red, as
-                Korean document reviews do. Deleted text is not marked.
+            mark_changes: Hangul (HWPX, HWP) documents only. Leave it unset unless the user
+                asks in their message to have the changes marked (for example "수정한 곳은
+                빨간색으로", "바뀐 곳 표시해줘", "mark the changes"). A plain request to change,
+                add or delete something is not such a request: the red color stays in the
+                document and the user has to remove it. true colors the changed words and new
+                text red. Deleted text is not marked.
         """
         parsed = [DocumentEdit.model_validate(e) if isinstance(e, dict) else e for e in edits]
         project = (config.get("configurable") or {}).get("project")
