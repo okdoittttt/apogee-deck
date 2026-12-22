@@ -196,7 +196,7 @@ export function DocumentViewer({ target, onClose }: { target: OpenedTarget; onCl
 
   return (
     <aside
-      className="fixed inset-0 z-40 flex flex-col bg-app md:static md:z-auto md:w-[min(600px,42vw)] md:shrink-0 md:border-l md:border-line"
+      className="fixed inset-0 z-40 flex flex-col bg-app md:static md:z-auto md:w-full md:shrink-0 md:border-l md:border-line"
       aria-label="문서 보기"
     >
       <header className="flex items-center gap-3 border-b border-line px-4 py-3">

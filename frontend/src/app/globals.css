@@ -81,3 +81,8 @@ body {
   background-color: rgb(245 158 11 / 0.45);
   color: inherit;
 }
+
+/* 쪽 바깥의 가로 여백은 패널이 담당하고, Word 쪽 자체는 가용 폭을 채운다. */
+.docx-preview-box .docx-wrapper {
+  padding-inline: 0;
+}

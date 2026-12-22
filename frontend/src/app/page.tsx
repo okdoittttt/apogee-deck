@@ -19,6 +19,7 @@ import { MessageList } from "@/components/MessageList";
 import { ModelPicker } from "@/components/ModelPicker";
 import { MemoryView } from "@/components/MemoryView";
 import { NewProjectForm, ProjectView } from "@/components/ProjectView";
+import { DocumentPanelFrame } from "@/components/DocumentPanelFrame";
 import { Sidebar } from "@/components/Sidebar";
 import {
   type QueuedMessage,
@@ -1098,6 +1099,7 @@ function ChatApp({
           />
         </div>
 
+        <div className="flex min-w-0 flex-1">
         <main
           className="relative flex min-w-0 flex-1 flex-col"
           onDragOver={(e) => {
@@ -1257,10 +1259,14 @@ function ChatApp({
             </>
           )}
         </main>
-        {viewerTarget && <DocumentViewer target={viewerTarget} onClose={closeViewer} />}
-        {editedTarget && (
-          <EditedDocumentPanel target={editedTarget} onClose={closeEdited} onNotice={setToast} />
+        {(viewerTarget || editedTarget) && (
+          <DocumentPanelFrame edited={!!editedTarget}>
+            {editedTarget
+              ? <EditedDocumentPanel target={editedTarget} onClose={closeEdited} onNotice={setToast} />
+              : viewerTarget && <DocumentViewer target={viewerTarget} onClose={closeViewer} />}
+          </DocumentPanelFrame>
         )}
+        </div>
         <Toast message={toast} onClose={closeToast} />
       </div>
       </OpenEditedProvider>

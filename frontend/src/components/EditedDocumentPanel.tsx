@@ -86,14 +86,12 @@ function parseCsv(text: string): string[][] {
   return rows;
 }
 
-/** A4 쪽 너비(px). 패널이 좁으면 이 너비를 패널에 맞춰 줄여 보여준다. */
-const PAGE_WIDTH = 816;
-
 /** Word 파일을 브라우저에서 그린다 (docx-preview). 실제 Word 와 조금 다를 수 있다. */
 function DocxPreview({ blob }: { blob: Blob }) {
   const boxRef = useRef<HTMLDivElement>(null);
   const pageRef = useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string | null>(null);
+  const [pageWidth, setPageWidth] = useState(0);
   const [zoom, setZoom] = useState(1);
 
   useEffect(() => {
@@ -114,7 +112,13 @@ function DocxPreview({ blob }: { blob: Blob }) {
         }),
       )
       .then(() => {
-        if (!cancelled) setError(null);
+        if (cancelled) return;
+        let widest = 0;
+        for (const section of page.querySelectorAll<HTMLElement>("section.docx")) {
+          widest = Math.max(widest, section.offsetWidth);
+        }
+        setPageWidth(widest);
+        setError(null);
       })
       .catch((e: unknown) => {
         if (!cancelled) setError(messageOf(e));
@@ -124,16 +128,16 @@ function DocxPreview({ blob }: { blob: Blob }) {
     };
   }, [blob]);
 
-  // 패널 너비에 맞춰 쪽을 줄인다.
+  // 가로 용지와 혼합 문서도 가장 넓은 실제 쪽을 기준으로 비율을 유지한다.
   useEffect(() => {
     const box = boxRef.current;
-    if (!box) return;
+    if (!box || !pageWidth) return;
     const observer = new ResizeObserver(() => {
-      setZoom(Math.min(1, (box.clientWidth - 8) / PAGE_WIDTH));
+      if (box.clientWidth > 0) setZoom(box.clientWidth / pageWidth);
     });
     observer.observe(box);
     return () => observer.disconnect();
-  }, []);
+  }, [pageWidth]);
 
   return (
     <div ref={boxRef} className="docx-preview-box">
@@ -211,7 +215,9 @@ function SlideCanvas({
           ref={canvasRef}
           width={SLIDE_PIXELS}
           height={Math.round(SLIDE_PIXELS * ratio)}
-          className="block h-auto w-full bg-white"
+          // pptxviewjs는 인라인 치수를 그리기 해상도로 읽는다. 표시 크기는 패널 폭을 따른다.
+          style={{ width: SLIDE_PIXELS, height: Math.round(SLIDE_PIXELS * ratio) }}
+          className="block h-auto! w-full! bg-white"
         />
         {failed && (
           <p className="absolute inset-0 flex items-center justify-center bg-app/90 p-4 text-center text-[12px] text-muted">
@@ -382,7 +388,7 @@ function HwpPreview({ documentId }: { documentId: string }) {
   if (error) return <p role="alert" className="mt-6 text-sm text-red-600">{error}</p>;
   if (!url) return <Loading />;
   return (
-    <object data={url} type="application/pdf" aria-label="한글 문서 미리보기" className="h-[75vh] w-full">
+    <object data={`${url}#navpanes=0&view=FitH&zoom=page-width`} type="application/pdf" aria-label="한글 문서 미리보기" className="block h-full min-h-64 w-full">
       <a href={url} target="_blank" rel="noopener noreferrer">PDF 열기</a>
     </object>
   );
@@ -710,7 +716,7 @@ export function EditedDocumentPanel({
 
   return (
     <aside
-      className="fixed inset-0 z-40 flex flex-col bg-app md:static md:z-auto md:w-[min(640px,45vw)] md:shrink-0 md:border-l md:border-line"
+      className="fixed inset-0 z-40 flex flex-col bg-app md:static md:z-auto md:w-full md:shrink-0 md:border-l md:border-line"
       aria-label="수정본 보기"
     >
       <header className="flex items-center gap-3 border-b border-line px-4 py-3">
@@ -752,7 +758,9 @@ export function EditedDocumentPanel({
           </button>
         ))}
       </nav>
-      <div className="flex-1 overflow-y-auto px-4 pb-10 pt-3">
+      <div className={tab === "preview" && (shown.kind === "hwp" || shown.kind === "hwpx")
+        ? "min-h-0 flex-1 overflow-hidden"
+        : "flex-1 overflow-y-auto px-4 pb-10 pt-3"}>
         {tab === "preview" && <Preview documentId={shown.documentId} kind={shown.kind} />}
         {tab === "changes" && <Changes documentId={shown.documentId} />}
         {tab === "versions" && (
